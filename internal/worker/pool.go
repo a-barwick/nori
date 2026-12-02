@@ -128,7 +128,15 @@ func (p *Pool) StepOnce(ctx context.Context) (bool, error) {
 			_ = p.clearLaneWake(ctx, scope, claim.LaneKey, claim.LeaseToken)
 			return false, nil
 		}
-		return p.cfg.Tasks.StepLane(ctx, scope, taskID, claim.LeaseToken)
+		didWork, stepErr := p.cfg.Tasks.StepLane(ctx, scope, taskID, claim.LeaseToken)
+		if stepErr != nil {
+			return didWork, stepErr
+		}
+		drained, outErr := p.DrainOutboxOnce(ctx, scope)
+		if outErr != nil {
+			return didWork || drained > 0, outErr
+		}
+		return didWork || drained > 0, nil
 
 	case claim.LaneKey == nori.ConsolidateLane():
 		if p.cfg.Memory == nil {

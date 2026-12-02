@@ -856,32 +856,41 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		},
 	}
 
-	onDelta := func(delta nori.ModelStreamDelta) {
-		if delta.TextDelta == "" || ctx.Err() != nil {
+	sanitizer := newStreamDeltaSanitizer(r.cfg.Surface.Formatting, untrustedTurn)
+	emitEphemeralDelta := func(text string) {
+		if text == "" || r.cfg.EphemeralStream == nil || ctx.Err() != nil {
 			return
 		}
-		deltaNow := r.now()
 		payload, err := json.Marshal(map[string]any{
 			"turn_id":         turn.ID,
 			"conversation_id": convID,
-			"delta":           delta.TextDelta,
+			"delta":           text,
 		})
 		if err != nil {
 			return
 		}
-		_ = r.cfg.Store.WithTx(ctx, turnScope, func(tx store.Tx) error {
-			_, err := tx.AppendEvent(ctx, nori.Event{
-				ID:             r.newID("evt"),
-				NamespaceID:    turnScope.NamespaceID,
-				AgentID:        turnScope.AgentID,
-				ConversationID: convID,
-				TurnID:         turn.ID,
-				Kind:           "token.delta",
-				Payload:        payload,
-				CreatedAt:      deltaNow,
-			})
-			return err
+		r.cfg.EphemeralStream.Publish(nori.Event{
+			Seq:            0,
+			ID:             r.newID("evt"),
+			NamespaceID:    turnScope.NamespaceID,
+			AgentID:        turnScope.AgentID,
+			ConversationID: convID,
+			TurnID:         turn.ID,
+			Kind:           "token.delta",
+			Payload:        payload,
+			CreatedAt:      r.now(),
 		})
+	}
+	onDelta := func(delta nori.ModelStreamDelta) {
+		if ctx.Err() != nil {
+			return
+		}
+		if delta.TextDelta != "" {
+			emitEphemeralDelta(sanitizer.Push(delta.TextDelta))
+		}
+		if delta.Done {
+			emitEphemeralDelta(sanitizer.Flush())
+		}
 	}
 
 	var (
@@ -908,11 +917,13 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		roundReq.Messages = workingMessages
 		roundReq.Tools = outerTools
 
+		sanitizer.Reset()
 		var resp nori.ModelResponse
 		resp, modelErr = r.cfg.Guard.Execute(ctx, turnScope, resolved, roundReq, r.cfg.Surface.QuotaGate, onDelta)
 		if modelErr != nil {
 			break
 		}
+		emitEphemeralDelta(sanitizer.Flush())
 
 		if untrustedTurn || len(resp.ToolCalls) == 0 {
 			replyText = resp.Text
@@ -937,31 +948,8 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			txToolCalls = append(txToolCalls, normalizedCalls...)
 			replyText = resp.Text
 			if strings.TrimSpace(replyText) == "" && !onlyReactToolCalls(normalizedCalls) {
-				ackMessages := make([]nori.ChatMessage, 0, len(workingMessages)+1+len(normalizedCalls))
-				ackMessages = append(ackMessages, workingMessages...)
-				ackMessages = append(ackMessages, nori.ChatMessage{
-					Role:      nori.RoleAssistant,
-					ToolCalls: normalizedCalls,
-				})
-				for _, tc := range normalizedCalls {
-					receipt, _ := json.Marshal(map[string]string{
-						"status": "accepted",
-						"action": tc.Name,
-					})
-					ackMessages = append(ackMessages, nori.ChatMessage{
-						Role:       nori.RoleTool,
-						Name:       tc.Name,
-						ToolCallID: tc.ID,
-						Content:    string(receipt),
-					})
-				}
-				ackReq := modelReq
-				ackReq.Messages = ackMessages
-				ackReq.Tools = nil
-				ackResp, ackErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, ackReq, r.cfg.Surface.QuotaGate, onDelta)
-				if ackErr == nil && strings.TrimSpace(ackResp.Text) != "" {
-					replyText = ackResp.Text
-				}
+				replyText = deterministicToolAck(normalizedCalls)
+				emitEphemeralDelta(replyText)
 			}
 			break
 		}
@@ -1011,7 +999,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 				continue
 			}
 
-			decision, permErr := r.evaluateDirectPermission(ctx, turnScope, extTool)
+			decision, permErr := r.evaluateDirectPermission(ctx, turnScope, extTool, turn.ID, tc.ID, step, tc.Arguments, tainted)
 			if permErr != nil {
 				stopHeartbeat()
 				return false, permErr
@@ -1097,11 +1085,13 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			finalReq := modelReq
 			finalReq.Messages = workingMessages
 			finalReq.Tools = nil
+			sanitizer.Reset()
 			finalResp, finalErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, finalReq, r.cfg.Surface.QuotaGate, onDelta)
 			if finalErr != nil {
 				modelErr = finalErr
 				break
 			}
+			emitEphemeralDelta(sanitizer.Flush())
 			replyText = finalResp.Text
 		}
 	}
@@ -1661,6 +1651,7 @@ func (r *Runner) executeTxToolCalls(
 		switch tc.Name {
 		case "dispatch":
 			var args struct {
+				Title       string   `json:"title"`
 				Request     string   `json:"request"`
 				For         string   `json:"for"`
 				ForTaskID   string   `json:"for_task_id"`
@@ -1685,6 +1676,7 @@ func (r *Runner) executeTxToolCalls(
 				attached = input.Attachments
 			}
 			taskRun, err := handler.Dispatch(ctx, tx, turnScope, audience, turn, DispatchArgs{
+				Title:       strings.TrimSpace(args.Title),
 				Request:     args.Request,
 				ForTaskID:   forTaskID,
 				QuestionID:  strings.TrimSpace(args.QuestionID),
@@ -1703,6 +1695,7 @@ func (r *Runner) executeTxToolCalls(
 				TaskID:     taskRun.ID,
 				QuestionID: strings.TrimSpace(args.QuestionID),
 				Text:       strings.TrimSpace(args.Request),
+				Title:      taskRun.Title,
 				ActorID:    turn.ActorID,
 				Applied:    true,
 				CreatedAt:  now,
@@ -2121,6 +2114,59 @@ func onlyReactToolCalls(calls []nori.ModelToolCall) bool {
 	return true
 }
 
+// deterministicToolAck returns a zero-cost, warm, concise (4–6 word) fallback
+// acknowledgment when a model emits async outer tool calls without pre-tool text.
+// Every phrase complies with Nori's voice lint rules and never leaks tool names.
+func deterministicToolAck(calls []nori.ModelToolCall) string {
+	var (
+		dispatchCount int
+		hasSteer      bool
+		hasAnswer     bool
+		hasStop       bool
+		hasHold       bool
+		hasRemember   bool
+		hasForget     bool
+	)
+	for _, tc := range calls {
+		switch tc.Name {
+		case "dispatch":
+			dispatchCount++
+		case "steer":
+			hasSteer = true
+		case "answer":
+			hasAnswer = true
+		case "stop":
+			hasStop = true
+		case "hold":
+			hasHold = true
+		case "remember":
+			hasRemember = true
+		case "forget":
+			hasForget = true
+		}
+	}
+	switch {
+	case dispatchCount > 1:
+		return "On it—starting those now."
+	case dispatchCount == 1:
+		return "On it—digging in now."
+	case hasStop:
+		return "Got it—stopping that now."
+	case hasSteer:
+		return "Got it—updating that now."
+	case hasAnswer:
+		return "Got it—passing that along."
+	case hasHold:
+		return "Noted—I'll check that next."
+	case hasRemember:
+		return "Got it—saved for later."
+	case hasForget:
+		return "Got it—cleared that out."
+	default:
+		return "On it—handling that now."
+	}
+}
+
 // PostAssistantMessage atomically ensures the target conversation exists,
 // appends an assistant Message (with optional opaque Parts and host
 // FormattingConfig.ExtractParts extraction), and emits a message.created SSE
@@ -2328,7 +2374,38 @@ func coreConversationToolNames() map[string]bool {
 	return names
 }
 
-func (r *Runner) evaluateDirectPermission(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (permissions.Decision, error) {
+func (r *Runner) evaluateDirectPermission(
+	ctx context.Context,
+	scope nori.Scope,
+	tool nori.ExtensionTool,
+	turnID, callID string,
+	step int,
+	args json.RawMessage,
+	tainted bool,
+) (permissions.Decision, error) {
+	if r.cfg.Surface.PermissionEvaluator != nil {
+		res, err := r.cfg.Surface.PermissionEvaluator.Evaluate(ctx, nori.PermissionCheckRequest{
+			Scope:       scope,
+			Tool:        tool,
+			ToolName:    tool.Spec.Name,
+			CallID:      callID,
+			Step:        step,
+			EffectClass: tool.EffectClass,
+			Arguments:   args,
+			Tainted:     tainted,
+		})
+		if err != nil {
+			return "", err
+		}
+		switch res.Decision {
+		case nori.PermissionAllow:
+			return permissions.DecisionAllow, nil
+		case nori.PermissionDeny:
+			return permissions.DecisionDeny, nil
+		case nori.PermissionAsk:
+			return permissions.DecisionAsk, nil
+		}
+	}
 	if r.cfg.Permissions != nil {
 		return r.cfg.Permissions.Evaluate(ctx, scope, tool)
 	}

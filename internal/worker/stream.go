@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/a-barwick/nori/internal/store"
@@ -14,17 +15,116 @@ import (
 const (
 	eventStreamBatchLimit   = 128
 	eventStreamFallbackPoll = 100 * time.Millisecond
+	ephemeralSubBufferSize  = 256
 )
 
+type streamSub struct {
+	namespaceID    string
+	agentID        string
+	conversationID string
+	ch             chan nori.Event
+}
+
+// StreamBroker fans out ephemeral in-memory streaming events (such as live
+// token.delta chunks with Seq == 0) to active ReplayAndStream subscribers
+// without persisting rows into nori_events.
+type StreamBroker struct {
+	mu     sync.RWMutex
+	nextID uint64
+	subs   map[uint64]*streamSub
+}
+
+// NewStreamBroker constructs an empty in-memory StreamBroker.
+func NewStreamBroker() *StreamBroker {
+	return &StreamBroker{
+		subs: make(map[uint64]*streamSub),
+	}
+}
+
+// Publish fans out ev (forcing Seq == 0) non-blockingly to every matching
+// subscriber scoped by (NamespaceID, AgentID) and optional ConversationID.
+func (b *StreamBroker) Publish(ev nori.Event) {
+	if b == nil {
+		return
+	}
+	ev.Seq = 0
+
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	for _, sub := range b.subs {
+		if sub.namespaceID != ev.NamespaceID || sub.agentID != ev.AgentID {
+			continue
+		}
+		if sub.conversationID != "" && ev.ConversationID != "" && sub.conversationID != ev.ConversationID {
+			continue
+		}
+		select {
+		case sub.ch <- ev:
+		default:
+			// Drop ephemeral token deltas for stalled consumers rather than blocking the model stream.
+		}
+	}
+}
+
+// Subscribe registers an ephemeral event channel scoped to (scope.NamespaceID,
+// scope.AgentID) and optional conversationID. Callers must invoke the returned
+// unsubscribe function when finished.
+func (b *StreamBroker) Subscribe(scope nori.Scope, conversationID string) (<-chan nori.Event, func()) {
+	if b == nil {
+		return nil, func() {}
+	}
+	ch := make(chan nori.Event, ephemeralSubBufferSize)
+	sub := &streamSub{
+		namespaceID:    scope.NamespaceID,
+		agentID:        scope.AgentID,
+		conversationID: conversationID,
+		ch:             ch,
+	}
+	b.mu.Lock()
+	b.nextID++
+	id := b.nextID
+	b.subs[id] = sub
+	b.mu.Unlock()
+
+	var once sync.Once
+	unsub := func() {
+		once.Do(func() {
+			b.mu.Lock()
+			delete(b.subs, id)
+			b.mu.Unlock()
+		})
+	}
+	return ch, unsub
+}
+
 // EventStream replays committed nori_events rows and streams live cross-process
-// updates via Store.SubscribeEvents and RLS-scoped ListEventsSince queries.
+// updates via Store.SubscribeEvents and RLS-scoped ListEventsSince queries,
+// merged with live in-memory ephemeral events (Seq == 0) from StreamBroker.
 type EventStream struct {
-	store store.Store
+	store  store.Store
+	broker *StreamBroker
 }
 
 // NewEventStream constructs an EventStream backed by st.
 func NewEventStream(st store.Store) *EventStream {
 	return &EventStream{store: st}
+}
+
+// NewEventStreamWithBroker constructs an EventStream backed by st and an
+// in-memory StreamBroker for ephemeral token.delta delivery.
+func NewEventStreamWithBroker(st store.Store, broker *StreamBroker) *EventStream {
+	return &EventStream{
+		store:  st,
+		broker: broker,
+	}
+}
+
+// SetBroker attaches or replaces the in-memory StreamBroker on es.
+func (es *EventStream) SetBroker(broker *StreamBroker) {
+	if es == nil {
+		return
+	}
+	es.broker = broker
 }
 
 // ReplayAndStream subscribes to lightweight event notifications BEFORE reading
@@ -75,6 +175,35 @@ func (es *EventStream) ReplayAndStream(
 	notifyCh, err := es.store.SubscribeEvents(ctx)
 	if err != nil {
 		return err
+	}
+
+	var ephemeralCh <-chan nori.Event
+	if es.broker != nil {
+		var unsub func()
+		ephemeralCh, unsub = es.broker.Subscribe(scope, conversationID)
+		defer unsub()
+	}
+
+	allowConversation := func(convID string) (bool, error) {
+		if scope.IsAdmin || convID == "" {
+			return true, nil
+		}
+		if allowed, cached := convAuthCache[convID]; cached {
+			return allowed, nil
+		}
+		allowed := true
+		err := es.store.WithTx(ctx, scope, func(tx store.Tx) error {
+			ok, found, txErr := checkConversationAccessTx(ctx, tx, scope, convID)
+			if txErr != nil {
+				return txErr
+			}
+			if found {
+				convAuthCache[convID] = ok
+				allowed = ok
+			}
+			return nil
+		})
+		return allowed, err
 	}
 
 	cursor := lastEventID
@@ -163,6 +292,31 @@ func (es *EventStream) ReplayAndStream(
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case ev, ok := <-ephemeralCh:
+			if !ok {
+				ephemeralCh = nil
+				continue
+			}
+			if ev.NamespaceID != scope.NamespaceID || ev.AgentID != scope.AgentID {
+				continue
+			}
+			if conversationID != "" && ev.ConversationID != "" && ev.ConversationID != conversationID {
+				continue
+			}
+			allowed, authErr := allowConversation(ev.ConversationID)
+			if authErr != nil {
+				return authErr
+			}
+			if !allowed {
+				if conversationID != "" {
+					return nori.ErrUnauthorized
+				}
+				continue
+			}
+			ev.Seq = 0
+			if err := onEvent(ev); err != nil {
+				return err
+			}
 		case notif, ok := <-notifyCh:
 			if !ok {
 				if ctx.Err() != nil {

@@ -135,15 +135,23 @@ func BuildConversationMessages(in ConversationPromptInput) []nori.ChatMessage {
 	return msgs
 }
 
+// CapabilityCatalogEntry describes a loadable capability group shown in TaskContext.
+type CapabilityCatalogEntry struct {
+	Name   string
+	Title  string
+	Loaded bool
+}
+
 // TaskPromptInput provides all inputs needed to assemble deterministic messages
 // for a background TaskRunner step.
 type TaskPromptInput struct {
-	Surface      nori.Surface
-	Task         nori.TaskRun
-	CoreMemories []nori.CoreMemory
-	Skills       []nori.Skill
-	History      []nori.ChatMessage
-	Now          time.Time
+	Surface           nori.Surface
+	Task              nori.TaskRun
+	CoreMemories      []nori.CoreMemory
+	Skills            []nori.Skill
+	CapabilityCatalog []CapabilityCatalogEntry
+	History           []nori.ChatMessage
+	Now               time.Time
 }
 
 // BuildTaskMessages assembles deterministic messages for a TaskRunner step.
@@ -536,6 +544,25 @@ func buildTaskDynamicContext(in TaskPromptInput, audience nori.Audience) string 
 	}
 
 	writeEnabledSkillsSection(&b, in.Skills)
+	if len(in.CapabilityCatalog) > 0 {
+		caps := make([]CapabilityCatalogEntry, len(in.CapabilityCatalog))
+		copy(caps, in.CapabilityCatalog)
+		sort.Slice(caps, func(i, j int) bool {
+			return caps[i].Name < caps[j].Name
+		})
+		b.WriteString("\n## Loadable Capabilities (call capability_load)\n")
+		for _, c := range caps {
+			status := "load first"
+			if c.Loaded {
+				status = "loaded"
+			}
+			if c.Title != "" {
+				fmt.Fprintf(&b, "- %s (%s): %s\n", c.Name, c.Title, status)
+			} else {
+				fmt.Fprintf(&b, "- %s: %s\n", c.Name, status)
+			}
+		}
+	}
 	return strings.TrimRight(b.String(), "\n")
 }
 

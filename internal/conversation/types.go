@@ -26,6 +26,7 @@ const (
 
 // DispatchArgs carries arguments for dispatching a new background task or subtask.
 type DispatchArgs struct {
+	Title       string
 	Request     string
 	ForTaskID   string
 	QuestionID  string
@@ -43,6 +44,12 @@ type TaskCommandHandler interface {
 	Hold(ctx context.Context, tx store.Tx, scope nori.Scope, taskID, question string) (nori.TaskHold, error)
 }
 
+// EphemeralPublisher fans out non-persisted live streaming events (such as
+// token.delta with Seq == 0) to active subscribers without touching nori_events.
+type EphemeralPublisher interface {
+	Publish(ev nori.Event)
+}
+
 // Config configures a conversation Runner.
 type Config struct {
 	Store               store.Store
@@ -58,6 +65,7 @@ type Config struct {
 	ContextTimeout      time.Duration
 	MaxDirectToolRounds int
 	TaskCommands        TaskCommandHandler
+	EphemeralStream     EphemeralPublisher
 }
 
 // defaultTaskCommandHandler provides a built-in fallback TaskCommandHandler
@@ -116,6 +124,7 @@ func (h *defaultTaskCommandHandler) Dispatch(
 	taskID := h.runner.newID("task")
 	taskRun := nori.TaskRun{
 		ID:               taskID,
+		Title:            strings.TrimSpace(args.Title),
 		ParentTaskID:     args.ForTaskID,
 		ParentQuestionID: args.QuestionID,
 		NamespaceID:      scope.NamespaceID,

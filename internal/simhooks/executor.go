@@ -51,6 +51,7 @@ type DeterministicExecutor struct {
 	Conversations *conversation.Runner
 	Tasks         *task.Runner
 	Worker        *worker.Pool
+	StreamBroker  *worker.StreamBroker
 	Events        *worker.EventStream
 	Surface       nori.Surface
 	WorkerID      string
@@ -122,18 +123,21 @@ func NewDeterministicExecutor(cfg ExecutorConfig) *DeterministicExecutor {
 	extReg := extensions.NewRegistry(surface.Extensions...)
 	memSvc := memory.NewService(faultSt, guard, clock.Now, func() string { return rng.ID("mem") })
 
+	broker := worker.NewStreamBroker()
+
 	convRunner := conversation.NewRunner(conversation.Config{
-		Store:          faultSt,
-		Guard:          guard,
-		Memory:         memSvc,
-		Skills:         skillSvc,
-		Permissions:    permSvc,
-		Extensions:     extReg,
-		Surface:        surface,
-		Clock:          clock.Now,
-		IDGen:          func() string { return rng.ID("conv") },
-		LeaseTTL:       leaseTTL,
-		ContextTimeout: contextTimeout,
+		Store:           faultSt,
+		Guard:           guard,
+		Memory:          memSvc,
+		Skills:          skillSvc,
+		Permissions:     permSvc,
+		Extensions:      extReg,
+		Surface:         surface,
+		Clock:           clock.Now,
+		IDGen:           func() string { return rng.ID("conv") },
+		LeaseTTL:        leaseTTL,
+		ContextTimeout:  contextTimeout,
+		EphemeralStream: broker,
 	})
 
 	taskRunner := task.NewRunner(task.Config{
@@ -180,7 +184,8 @@ func NewDeterministicExecutor(cfg ExecutorConfig) *DeterministicExecutor {
 		Conversations: convRunner,
 		Tasks:         taskRunner,
 		Worker:        pool,
-		Events:        worker.NewEventStream(faultSt),
+		StreamBroker:  broker,
+		Events:        worker.NewEventStreamWithBroker(faultSt, broker),
 		Surface:       surface,
 		WorkerID:      workerID,
 		LeaseTTL:      leaseTTL,

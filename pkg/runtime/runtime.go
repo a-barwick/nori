@@ -240,17 +240,20 @@ func New(st *StoreHandle, surface nori.Surface, opts Options) (*Runtime, error) 
 	extReg := extensions.NewRegistry(surface.Extensions...)
 	memSvc := memory.NewService(st.inner, guard, clock, idGen)
 
+	broker := worker.NewStreamBroker()
+
 	convRunner := conversation.NewRunner(conversation.Config{
-		Store:       st.inner,
-		Guard:       guard,
-		Memory:      memSvc,
-		Skills:      skillSvc,
-		Permissions: permSvc,
-		Extensions:  extReg,
-		Surface:     surface,
-		Clock:       clock,
-		IDGen:       idGen,
-		LeaseTTL:    leaseTTL,
+		Store:           st.inner,
+		Guard:           guard,
+		Memory:          memSvc,
+		Skills:          skillSvc,
+		Permissions:     permSvc,
+		Extensions:      extReg,
+		Surface:         surface,
+		Clock:           clock,
+		IDGen:           idGen,
+		LeaseTTL:        leaseTTL,
+		EphemeralStream: broker,
 	})
 
 	taskRunner := task.NewRunner(task.Config{
@@ -282,7 +285,7 @@ func New(st *StoreHandle, surface nori.Surface, opts Options) (*Runtime, error) 
 		Concurrency:      concurrency,
 	})
 
-	stream := worker.NewEventStream(st.inner)
+	stream := worker.NewEventStreamWithBroker(st.inner, broker)
 
 	return &Runtime{
 		store:          st.inner,
@@ -439,6 +442,16 @@ func (r *Runtime) SavePermissionRule(ctx context.Context, scope nori.Scope, rule
 	return r.permissions.SaveRule(ctx, scope, rule)
 }
 
+// GetPermissionRule loads a standing permission rule by ID.
+func (r *Runtime) GetPermissionRule(ctx context.Context, scope nori.Scope, ruleID string) (nori.PermissionRule, error) {
+	return r.permissions.GetRule(ctx, scope, ruleID)
+}
+
+// UpdatePermissionRule updates an existing standing permission rule by ID.
+func (r *Runtime) UpdatePermissionRule(ctx context.Context, scope nori.Scope, rule nori.PermissionRule) (nori.PermissionRule, error) {
+	return r.permissions.UpdateRule(ctx, scope, rule)
+}
+
 // DeletePermissionRule removes a permission rule by ID.
 func (r *Runtime) DeletePermissionRule(ctx context.Context, scope nori.Scope, ruleID string) error {
 	return r.permissions.DeleteRule(ctx, scope, ruleID)
@@ -447,6 +460,15 @@ func (r *Runtime) DeletePermissionRule(ctx context.Context, scope nori.Scope, ru
 // ListPermissionRules lists permission rules visible in scope.
 func (r *Runtime) ListPermissionRules(ctx context.Context, scope nori.Scope) ([]nori.PermissionRule, error) {
 	return r.permissions.ListRules(ctx, scope)
+}
+
+// ListExtensionTools returns all resolved host extension tools visible in scope
+// in deterministic ascending Spec.Name order.
+func (r *Runtime) ListExtensionTools(ctx context.Context, scope nori.Scope) ([]nori.ExtensionTool, error) {
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	return r.extensions.ResolveTools(ctx, scope)
 }
 
 // SaveSkill creates or updates a reusable skill playbook.
@@ -484,6 +506,33 @@ func (r *Runtime) GetTask(ctx context.Context, scope nori.Scope, taskID string) 
 // ListTasks returns all TaskRuns for scope in deterministic ascending ID order.
 func (r *Runtime) ListTasks(ctx context.Context, scope nori.Scope) ([]nori.TaskRun, error) {
 	return r.tasks.ListTasks(ctx, scope)
+}
+
+// AcceptTaskCommand applies a task control command (steer, answer, stop, hold,
+// or in-place continue) to an active or partial task.
+func (r *Runtime) AcceptTaskCommand(ctx context.Context, scope nori.Scope, cmd nori.TaskCommand) (nori.TaskCommand, error) {
+	return r.tasks.AcceptCommand(ctx, scope, cmd)
+}
+
+// ContinueTask creates a continuation TaskRun linked via ContinuesTaskID from a
+// partial, failed, or cancelled task with an updated spending budget.
+func (r *Runtime) ContinueTask(ctx context.Context, scope nori.Scope, taskID string, budgetUSD float64, note string) (nori.TaskRun, error) {
+	return r.tasks.ContinueTask(ctx, scope, taskID, budgetUSD, note)
+}
+
+// ListTaskToolCalls returns all durable ToolCallRecords for taskID in chronological order.
+func (r *Runtime) ListTaskToolCalls(ctx context.Context, scope nori.Scope, taskID string) ([]nori.ToolCallRecord, error) {
+	return r.tasks.ListTaskToolCalls(ctx, scope, taskID)
+}
+
+// ListAllToolCalls returns durable ToolCallRecords visible in scope ordered newest-first.
+func (r *Runtime) ListAllToolCalls(ctx context.Context, scope nori.Scope, limit int) ([]nori.ToolCallRecord, error) {
+	return r.tasks.ListAllToolCalls(ctx, scope, limit)
+}
+
+// GetToolCall loads a durable ToolCallRecord by IdempotencyKey (operation_id) or CallID.
+func (r *Runtime) GetToolCall(ctx context.Context, scope nori.Scope, id string) (nori.ToolCallRecord, error) {
+	return r.tasks.GetToolCall(ctx, scope, id)
 }
 
 // SummarizeUsage aggregates token and cost counters in scope since the given timestamp.

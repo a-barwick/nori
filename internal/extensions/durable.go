@@ -128,6 +128,9 @@ func InvokeDurable(
 				existing.Status = nori.ToolCallStarted
 				existing.Error = ""
 				existing.CompletedAt = nil
+				if len(bytes.TrimSpace(args)) > 0 {
+					existing.Arguments = cloneRawJSON(args)
+				}
 				payload, err := json.Marshal(existing)
 				if err != nil {
 					return fmt.Errorf("extensions: marshal resumed tool call: %w", err)
@@ -178,6 +181,9 @@ func InvokeDurable(
 				existing.Status = nori.ToolCallStarted
 				existing.Error = ""
 				existing.CompletedAt = nil
+				if len(bytes.TrimSpace(args)) > 0 {
+					existing.Arguments = cloneRawJSON(args)
+				}
 				payload, err := json.Marshal(existing)
 				if err != nil {
 					return fmt.Errorf("extensions: marshal retried tool call: %w", err)

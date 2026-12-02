@@ -199,6 +199,7 @@ const (
 	TaskQueued     TaskStatus = "queued"
 	TaskRunning    TaskStatus = "running"
 	TaskNeedsInput TaskStatus = "needs_input"
+	TaskPartial    TaskStatus = "partial"
 	TaskCompleted  TaskStatus = "completed"
 	TaskFailed     TaskStatus = "failed"
 	TaskCancelled  TaskStatus = "cancelled"
@@ -207,6 +208,11 @@ const (
 // IsTerminal reports whether the task status cannot transition further.
 func (s TaskStatus) IsTerminal() bool {
 	return s == TaskCompleted || s == TaskFailed || s == TaskCancelled
+}
+
+// IsResumable reports whether a task stopped in a resumable partial state.
+func (s TaskStatus) IsResumable() bool {
+	return s == TaskPartial
 }
 
 // TaskOrigin records the conversation and actor that spawned a task.
@@ -228,36 +234,53 @@ const (
 	CmdAnswer   TaskCommandKind = "answer"
 	CmdStop     TaskCommandKind = "stop"
 	CmdHold     TaskCommandKind = "hold"
+	CmdContinue TaskCommandKind = "continue"
 )
 
 // TaskCommand records an accepted task control command.
 type TaskCommand struct {
-	ID           string          `json:"id"`
-	Kind         TaskCommandKind `json:"kind"`
-	TaskID       string          `json:"task_id"`
-	QuestionID   string          `json:"question_id,omitempty"`
-	Interrupt    bool            `json:"interrupt,omitempty"`
-	Text         string          `json:"text,omitempty"`
-	ActorID      string          `json:"actor_id,omitempty"`
-	Applied      bool            `json:"applied,omitempty"`
-	Incorporated bool            `json:"incorporated,omitempty"`
-	CreatedAt    time.Time       `json:"created_at"`
+	ID              string          `json:"id"`
+	Kind            TaskCommandKind `json:"kind"`
+	TaskID          string          `json:"task_id"`
+	QuestionID      string          `json:"question_id,omitempty"`
+	Interrupt       bool            `json:"interrupt,omitempty"`
+	Text            string          `json:"text,omitempty"`
+	OptionIDs       []string        `json:"option_ids,omitempty"`
+	EditedArguments json.RawMessage `json:"edited_arguments,omitempty"`
+	Decision        string          `json:"decision,omitempty"`
+	BudgetUSD       float64         `json:"budget_usd,omitempty"`
+	Title           string          `json:"title,omitempty"`
+	ActorID         string          `json:"actor_id,omitempty"`
+	Applied         bool            `json:"applied,omitempty"`
+	Incorporated    bool            `json:"incorporated,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+// TaskQuestionOption represents a structured option item on a TaskQuestion.
+type TaskQuestionOption struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
 }
 
 // TaskQuestion represents a pending question, approval, or subtask work request.
 type TaskQuestion struct {
-	ID        string    `json:"id"`
-	TaskID    string    `json:"task_id"`
-	Reason    string    `json:"reason"` // "details", "approval", "work"
-	Kind      string    `json:"kind"`   // "user", "approval", "work"
-	Prompt    string    `json:"prompt"`
-	InputType string    `json:"input_type,omitempty"` // "text", "confirm", "choice"
-	Options   []string  `json:"options,omitempty"`
-	ToolName  string    `json:"tool_name,omitempty"`
-	CallID    string    `json:"call_id,omitempty"`
-	Resolved  bool      `json:"resolved,omitempty"`
-	Answer    string    `json:"answer,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID           string               `json:"id"`
+	TaskID       string               `json:"task_id"`
+	Reason       string               `json:"reason"` // "details", "approval", "work", etc.
+	Kind         string               `json:"kind"`   // "user", "approval", "work", etc.
+	Prompt       string               `json:"prompt"`
+	InputType    string               `json:"input_type,omitempty"` // "text", "confirm", "choice", "multi_choice", "date"
+	Options      []string             `json:"options,omitempty"`
+	OptionItems  []TaskQuestionOption `json:"option_items,omitempty"`
+	ToolName     string               `json:"tool_name,omitempty"`
+	CallID       string               `json:"call_id,omitempty"`
+	Arguments    json.RawMessage      `json:"arguments,omitempty"`
+	ActionDigest string               `json:"action_digest,omitempty"`
+	Metadata     json.RawMessage      `json:"metadata,omitempty"`
+	Resolved     bool                 `json:"resolved,omitempty"`
+	Answer       string               `json:"answer,omitempty"`
+	CreatedAt    time.Time            `json:"created_at"`
 }
 
 // TaskHold records a user follow-up question deferred until an unfinished task settles.
@@ -280,19 +303,23 @@ type TaskEvidence struct {
 
 // TaskOutcome holds the structured completion result of a task.
 type TaskOutcome struct {
+	Title              string            `json:"title,omitempty"`
 	Answer             string            `json:"answer"`
 	Parts              []json.RawMessage `json:"parts,omitempty"`
 	Evidence           []TaskEvidence    `json:"evidence,omitempty"`
 	Unmet              []string          `json:"unmet,omitempty"`
 	Incomplete         bool              `json:"incomplete,omitempty"`
+	IncompleteReason   string            `json:"incomplete_reason,omitempty"` // "budget_exhausted" | "max_steps"
 	OutcomeUnavailable bool              `json:"outcome_unavailable,omitempty"`
 }
 
 // TaskRun represents a background task executed by TaskRunner.
 type TaskRun struct {
 	ID               string           `json:"id"`
+	Title            string           `json:"title,omitempty"`
 	ParentTaskID     string           `json:"parent_task_id,omitempty"`
 	ParentQuestionID string           `json:"parent_question_id,omitempty"`
+	ContinuesTaskID  string           `json:"continues_task_id,omitempty"`
 	NamespaceID      string           `json:"namespace_id"`
 	AgentID          string           `json:"agent_id"`
 	Origin           TaskOrigin       `json:"origin"`
@@ -481,15 +508,27 @@ type UsageSummary struct {
 	LocalCalls            int64   `json:"local_calls"`
 }
 
-// PermissionRule defines a standing approval or denial rule for tool execution.
+// PermissionRule defines a standing approval, prompt, or denial rule for tool execution.
 type PermissionRule struct {
-	ID          string    `json:"id"`
-	NamespaceID string    `json:"namespace_id"`
-	AgentID     string    `json:"agent_id"`
-	ToolName    string    `json:"tool_name"`
-	Effect      string    `json:"effect"` // "allow" or "deny"
-	ActorID     string    `json:"actor_id,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID             string     `json:"id"`
+	Revision       int64      `json:"revision,omitempty"`
+	NamespaceID    string     `json:"namespace_id"`
+	AgentID        string     `json:"agent_id"`
+	ToolName       string     `json:"tool_name"`
+	Effect         string     `json:"effect"` // "allow", "ask", or "deny"
+	ActorID        string     `json:"actor_id,omitempty"`
+	Title          string     `json:"title,omitempty"`
+	ActionClasses  []string   `json:"action_classes,omitempty"`
+	ConnectionIDs  []string   `json:"connection_ids,omitempty"`
+	Recipients     []string   `json:"recipients,omitempty"`
+	ResourceIDs    []string   `json:"resource_ids,omitempty"`
+	AutomationID   string     `json:"automation_id,omitempty"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	MaxOperations  int        `json:"max_operations,omitempty"`
+	UsedOperations int        `json:"used_operations,omitempty"`
+	Summary        string     `json:"summary,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at,omitempty"`
 }
 
 // Skill represents a reusable playbook loaded by slug.

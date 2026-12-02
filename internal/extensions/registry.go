@@ -56,6 +56,12 @@ func (r *Registry) ResolveTools(ctx context.Context, scope nori.Scope) ([]nori.E
 			if prevExt, dup := seen[name]; dup {
 				return nil, fmt.Errorf("extensions(%s): duplicate tool name %q (already registered by %s)", extName, name, prevExt)
 			}
+			if strings.TrimSpace(tool.Source) == "" {
+				tool.Source = extName
+			}
+			if strings.TrimSpace(tool.Capability) == "" {
+				tool.Capability = extName
+			}
 			seen[name] = extName
 			resolved = append(resolved, tool)
 		}

@@ -1,10 +1,12 @@
 package task
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -108,17 +110,20 @@ func sanitizeID(s string) string {
 }
 
 type pausedToolCall struct {
-	Step       int             `json:"step"`
-	CallID     string          `json:"call_id"`
-	ToolName   string          `json:"tool_name"`
-	Arguments  json.RawMessage `json:"arguments,omitempty"`
-	QuestionID string          `json:"question_id"`
+	Step         int             `json:"step"`
+	CallID       string          `json:"call_id"`
+	ToolName     string          `json:"tool_name"`
+	Arguments    json.RawMessage `json:"arguments,omitempty"`
+	QuestionID   string          `json:"question_id"`
+	ActionDigest string          `json:"action_digest,omitempty"`
 }
 
 type taskState struct {
-	History    []nori.ChatMessage `json:"history,omitempty"`
-	PausedTool *pausedToolCall    `json:"paused_tool,omitempty"`
-	ChildParts []json.RawMessage  `json:"child_parts,omitempty"`
+	History            []nori.ChatMessage `json:"history,omitempty"`
+	PausedTool         *pausedToolCall    `json:"paused_tool,omitempty"`
+	ChildParts         []json.RawMessage  `json:"child_parts,omitempty"`
+	LoadedCapabilities []string           `json:"loaded_capabilities,omitempty"`
+	StepLimit          int                `json:"step_limit,omitempty"`
 }
 
 // Dispatch creates a new background TaskRun, persists it inside tx, appends a
@@ -182,6 +187,7 @@ func (r *Runner) Dispatch(
 
 	tr := nori.TaskRun{
 		ID:               taskID,
+		Title:            strings.TrimSpace(args.Title),
 		ParentTaskID:     args.ForTaskID,
 		ParentQuestionID: args.QuestionID,
 		NamespaceID:      scope.NamespaceID,
@@ -212,6 +218,7 @@ func (r *Runner) Dispatch(
 
 	if _, err := r.appendTaskEvent(ctx, tx, tr, "task.created", map[string]any{
 		"task_id":            tr.ID,
+		"title":              tr.Title,
 		"status":             tr.Status,
 		"request":            tr.Request,
 		"parent_task_id":     tr.ParentTaskID,
@@ -551,6 +558,560 @@ func (r *Runner) ListTasks(ctx context.Context, scope nori.Scope) ([]nori.TaskRu
 	return out, nil
 }
 
+// AcceptCommand applies a task control command (steer, answer, stop, hold, or
+// in-place continue) inside an RLS-scoped transaction and schedules a task wake.
+func (r *Runner) AcceptCommand(ctx context.Context, scope nori.Scope, cmd nori.TaskCommand) (nori.TaskCommand, error) {
+	if r == nil || r.cfg.Store == nil {
+		return nori.TaskCommand{}, errors.New("task: runner store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return nori.TaskCommand{}, err
+	}
+	taskID := strings.TrimSpace(cmd.TaskID)
+	if !nori.ValidID(taskID) {
+		return nori.TaskCommand{}, fmt.Errorf("%w: task_id %q", nori.ErrInvalidID, cmd.TaskID)
+	}
+	cmd.TaskID = taskID
+
+	var out nori.TaskCommand
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		var txErr error
+		switch cmd.Kind {
+		case nori.CmdSteer:
+			out, txErr = r.Steer(ctx, tx, scope, taskID, cmd.Text, cmd.Interrupt)
+		case nori.CmdAnswer:
+			out, txErr = r.answerWithCommandTx(ctx, tx, scope, cmd)
+		case nori.CmdStop:
+			out, txErr = r.Stop(ctx, tx, scope, taskID)
+		case nori.CmdHold:
+			var hold nori.TaskHold
+			hold, txErr = r.Hold(ctx, tx, scope, taskID, cmd.Text)
+			if txErr == nil {
+				out = nori.TaskCommand{
+					ID:        hold.ID,
+					Kind:      nori.CmdHold,
+					TaskID:    hold.TaskID,
+					Text:      hold.Question,
+					ActorID:   scope.ActorID,
+					Applied:   true,
+					CreatedAt: hold.CreatedAt,
+				}
+			}
+		case nori.CmdContinue:
+			out, txErr = r.continueInPlaceTx(ctx, tx, scope, cmd)
+		default:
+			return fmt.Errorf("%w: unsupported task command kind %q", nori.ErrInvalidID, cmd.Kind)
+		}
+		return txErr
+	})
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	return out, nil
+}
+
+func (r *Runner) answerWithCommandTx(ctx context.Context, tx store.Tx, scope nori.Scope, in nori.TaskCommand) (nori.TaskCommand, error) {
+	tr, rev, err := getTaskTx(ctx, tx, in.TaskID)
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	if !authorizeTaskCommand(scope, tr) {
+		return nori.TaskCommand{}, nori.ErrUnauthorized
+	}
+	if tr.Status.IsTerminal() {
+		return nori.TaskCommand{}, nori.ErrBusy
+	}
+	if tr.CurrentQuestion == nil {
+		return nori.TaskCommand{}, fmt.Errorf("%w: no active question for task %q", nori.ErrNotFound, in.TaskID)
+	}
+	questionID := strings.TrimSpace(in.QuestionID)
+	if questionID == "" {
+		questionID = tr.CurrentQuestion.ID
+	}
+	if tr.CurrentQuestion.ID != questionID || tr.CurrentQuestion.Resolved {
+		return nori.TaskCommand{}, fmt.Errorf("%w: question %q does not match active unresolved question", nori.ErrBusy, questionID)
+	}
+
+	answerText := strings.TrimSpace(in.Text)
+	decision := strings.TrimSpace(in.Decision)
+	if answerText == "" {
+		switch {
+		case decision != "":
+			answerText = decision
+		case len(in.OptionIDs) > 0:
+			answerText = strings.Join(in.OptionIDs, ", ")
+		}
+	}
+
+	var editedArgs json.RawMessage
+	if trimmed := bytes.TrimSpace(in.EditedArguments); len(trimmed) > 0 {
+		if !json.Valid(trimmed) {
+			return nori.TaskCommand{}, fmt.Errorf("%w: edited_arguments must be valid JSON", nori.ErrInvalidID)
+		}
+		editedArgs = make(json.RawMessage, len(trimmed))
+		copy(editedArgs, trimmed)
+	}
+	var optionIDs []string
+	if len(in.OptionIDs) > 0 {
+		optionIDs = append([]string(nil), in.OptionIDs...)
+	}
+
+	now := r.now()
+	qCopy := *tr.CurrentQuestion
+	qCopy.Resolved = true
+	qCopy.Answer = answerText
+	tr.CurrentQuestion = &qCopy
+
+	cmd := nori.TaskCommand{
+		ID:              r.nextID("cmd"),
+		Kind:            nori.CmdAnswer,
+		TaskID:          in.TaskID,
+		QuestionID:      questionID,
+		Text:            answerText,
+		OptionIDs:       optionIDs,
+		EditedArguments: editedArgs,
+		Decision:        decision,
+		ActorID:         scope.ActorID,
+		CreatedAt:       now,
+	}
+	tr.PendingCommands = append(tr.PendingCommands, cmd)
+	if tr.Status == nori.TaskNeedsInput {
+		tr.Status = nori.TaskRunning
+	}
+	tr.UpdatedAt = now
+
+	saved, err := putTaskTx(ctx, tx, tr, store.PutRecordOpts{ExpectedRevision: rev})
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	tr.Revision = saved.Revision
+
+	if _, err := r.appendTaskEvent(ctx, tx, tr, "task.answered", map[string]any{
+		"task_id":     tr.ID,
+		"question_id": questionID,
+		"command_id":  cmd.ID,
+		"decision":    decision,
+	}, now); err != nil {
+		return nori.TaskCommand{}, err
+	}
+
+	if err := tx.ScheduleWake(ctx, nori.TaskLane(in.TaskID), now, now, "task_answer"); err != nil {
+		return nori.TaskCommand{}, err
+	}
+	return cmd, nil
+}
+
+func (r *Runner) continueInPlaceTx(ctx context.Context, tx store.Tx, scope nori.Scope, in nori.TaskCommand) (nori.TaskCommand, error) {
+	tr, rev, err := getTaskTx(ctx, tx, in.TaskID)
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	if !authorizeTaskCommand(scope, tr) {
+		return nori.TaskCommand{}, nori.ErrUnauthorized
+	}
+	if tr.Status != nori.TaskPartial {
+		return nori.TaskCommand{}, fmt.Errorf("%w: task %q status %q is not resumable", nori.ErrBusy, tr.ID, tr.Status)
+	}
+	if in.BudgetUSD < 0 {
+		return nori.TaskCommand{}, fmt.Errorf("%w: budget_usd must be >= 0", nori.ErrInvalidID)
+	}
+
+	now := r.now()
+	if in.BudgetUSD > 0 {
+		if in.BudgetUSD > tr.BudgetUSD && in.BudgetUSD > tr.SpentUSD {
+			tr.BudgetUSD = in.BudgetUSD
+		} else {
+			tr.BudgetUSD = tr.SpentUSD + in.BudgetUSD
+		}
+	} else if tr.BudgetUSD > 0 && tr.SpentUSD >= tr.BudgetUSD {
+		tr.BudgetUSD = tr.SpentUSD + tr.BudgetUSD
+	}
+	if strings.TrimSpace(in.Title) != "" {
+		tr.Title = strings.TrimSpace(in.Title)
+	}
+
+	st, stateRev, err := getTaskStateTx(ctx, tx, tr.ID)
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	baseLimit := r.cfg.MaxSteps
+	if baseLimit <= 0 {
+		baseLimit = defaultMaxSteps
+	}
+	if st.StepLimit < tr.Step+baseLimit {
+		st.StepLimit = tr.Step + baseLimit
+	}
+	if err := putTaskStateTx(ctx, tx, tr, st, stateRev, now); err != nil {
+		return nori.TaskCommand{}, err
+	}
+
+	cmd := nori.TaskCommand{
+		ID:        r.nextID("cmd"),
+		Kind:      nori.CmdContinue,
+		TaskID:    tr.ID,
+		Text:      strings.TrimSpace(in.Text),
+		BudgetUSD: tr.BudgetUSD,
+		Title:     tr.Title,
+		ActorID:   scope.ActorID,
+		CreatedAt: now,
+	}
+	tr.PendingCommands = append(tr.PendingCommands, cmd)
+	tr.Status = nori.TaskRunning
+	tr.CompletedAt = nil
+	tr.Outcome = nil
+	tr.Progress = "continuing"
+	tr.UpdatedAt = now
+
+	saved, err := putTaskTx(ctx, tx, tr, store.PutRecordOpts{ExpectedRevision: rev})
+	if err != nil {
+		return nori.TaskCommand{}, err
+	}
+	tr.Revision = saved.Revision
+
+	if _, err := r.appendTaskEvent(ctx, tx, tr, "task.continued", map[string]any{
+		"task_id":    tr.ID,
+		"command_id": cmd.ID,
+		"budget_usd": tr.BudgetUSD,
+		"status":     tr.Status,
+	}, now); err != nil {
+		return nori.TaskCommand{}, err
+	}
+
+	if err := tx.ScheduleWake(ctx, nori.TaskLane(tr.ID), now, now, "task_continue"); err != nil {
+		return nori.TaskCommand{}, err
+	}
+	return cmd, nil
+}
+
+// ContinueTask creates a new continuation TaskRun linked to taskID via
+// ContinuesTaskID with an updated budget and schedules it to run.
+func (r *Runner) ContinueTask(ctx context.Context, scope nori.Scope, taskID string, budgetUSD float64, note string) (nori.TaskRun, error) {
+	if r == nil || r.cfg.Store == nil {
+		return nori.TaskRun{}, errors.New("task: runner store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return nori.TaskRun{}, err
+	}
+	taskID = strings.TrimSpace(taskID)
+	if !nori.ValidID(taskID) {
+		return nori.TaskRun{}, fmt.Errorf("%w: task_id %q", nori.ErrInvalidID, taskID)
+	}
+	if budgetUSD < 0 {
+		return nori.TaskRun{}, fmt.Errorf("%w: budget_usd must be >= 0", nori.ErrInvalidID)
+	}
+
+	var created nori.TaskRun
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		prev, _, err := getTaskTx(ctx, tx, taskID)
+		if err != nil {
+			return err
+		}
+		if !authorizeTaskCommand(scope, prev) {
+			return nori.ErrUnauthorized
+		}
+		if prev.Status != nori.TaskPartial && prev.Status != nori.TaskFailed && prev.Status != nori.TaskCancelled {
+			return fmt.Errorf("%w: task %q with status %q cannot be continued", nori.ErrBusy, prev.ID, prev.Status)
+		}
+
+		// Collect prior operations so the continuation does not repeat completed external actions.
+		var priorOps []nori.ToolCallRecord
+		toolRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindToolCall})
+		if err != nil {
+			return err
+		}
+		for _, rec := range toolRecs {
+			var tc nori.ToolCallRecord
+			if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+				continue
+			}
+			if tc.TaskID == prev.ID {
+				priorOps = append(priorOps, tc)
+			}
+		}
+		sort.Slice(priorOps, func(i, j int) bool {
+			if !priorOps[i].CreatedAt.Equal(priorOps[j].CreatedAt) {
+				return priorOps[i].CreatedAt.Before(priorOps[j].CreatedAt)
+			}
+			return priorOps[i].IdempotencyKey < priorOps[j].IdempotencyKey
+		})
+
+		reason := prev.Error
+		if prev.Outcome != nil && prev.Outcome.IncompleteReason != "" {
+			reason = prev.Outcome.IncompleteReason
+		}
+		if reason == "" {
+			reason = string(prev.Status)
+		}
+
+		var reqB strings.Builder
+		fmt.Fprintf(&reqB, "Continue earlier task %s (stopped: %s). Original request: %s", prev.ID, reason, prev.Request)
+		if n := strings.TrimSpace(note); n != "" {
+			fmt.Fprintf(&reqB, "\nUser note: %s", n)
+		}
+		if prev.Outcome != nil && strings.TrimSpace(prev.Outcome.Answer) != "" {
+			fmt.Fprintf(&reqB, "\nPrevious partial summary: %s", strings.TrimSpace(prev.Outcome.Answer))
+		}
+		reqB.WriteString("\nDo not repeat external actions already completed; inspect prior operations with operation_read if needed.")
+		if len(priorOps) > 0 {
+			reqB.WriteString("\nPrior operations:")
+			limit := len(priorOps)
+			if limit > 40 {
+				limit = 40
+			}
+			for _, op := range priorOps[:limit] {
+				fmt.Fprintf(&reqB, "\n- %s %s (%s)", op.IdempotencyKey, op.ToolName, op.Status)
+			}
+		}
+
+		effectiveBudget := budgetUSD
+		if effectiveBudget <= 0 {
+			effectiveBudget = prev.BudgetUSD
+		}
+
+		now := r.now()
+		tr := nori.TaskRun{
+			ID:               r.nextID("task"),
+			Title:            prev.Title,
+			ParentTaskID:     prev.ParentTaskID,
+			ParentQuestionID: prev.ParentQuestionID,
+			ContinuesTaskID:  prev.ID,
+			NamespaceID:      prev.NamespaceID,
+			AgentID:          prev.AgentID,
+			Origin:           prev.Origin,
+			Request:          reqB.String(),
+			Attachments:      cloneAttachments(prev.Attachments),
+			Status:           nori.TaskQueued,
+			Step:             0,
+			Revision:         1,
+			Tainted:          prev.Tainted,
+			BudgetUSD:        effectiveBudget,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
+
+		saved, err := putTaskTx(ctx, tx, tr, store.PutRecordOpts{CreateOnly: true})
+		if err != nil {
+			return err
+		}
+		tr.Revision = saved.Revision
+
+		if _, err := r.appendTaskEvent(ctx, tx, tr, "task.created", map[string]any{
+			"task_id":            tr.ID,
+			"title":              tr.Title,
+			"status":             tr.Status,
+			"request":            tr.Request,
+			"continues_task_id":  tr.ContinuesTaskID,
+			"parent_task_id":     tr.ParentTaskID,
+			"parent_question_id": tr.ParentQuestionID,
+			"budget_usd":         tr.BudgetUSD,
+		}, now); err != nil {
+			return err
+		}
+
+		if _, err := r.appendTaskEvent(ctx, tx, prev, "task.continued", map[string]any{
+			"task_id":              prev.ID,
+			"continued_by_task_id": tr.ID,
+			"budget_usd":           tr.BudgetUSD,
+		}, now); err != nil {
+			return err
+		}
+
+		if err := tx.ScheduleWake(ctx, nori.TaskLane(tr.ID), now, now, "task_continued"); err != nil {
+			return err
+		}
+		created = tr
+		return nil
+	})
+	if err != nil {
+		return nori.TaskRun{}, err
+	}
+	return created, nil
+}
+
+// ListTaskToolCalls returns all persisted ToolCallRecords belonging to taskID
+// in chronological order.
+func (r *Runner) ListTaskToolCalls(ctx context.Context, scope nori.Scope, taskID string) ([]nori.ToolCallRecord, error) {
+	if r == nil || r.cfg.Store == nil {
+		return nil, errors.New("task: runner store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	taskID = strings.TrimSpace(taskID)
+	if !nori.ValidID(taskID) {
+		return nil, fmt.Errorf("%w: task_id %q", nori.ErrInvalidID, taskID)
+	}
+
+	var out []nori.ToolCallRecord
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		tr, _, tErr := getTaskTx(ctx, tx, taskID)
+		if tErr == nil {
+			if !authorizeTaskRead(scope, tr) {
+				return nori.ErrUnauthorized
+			}
+		} else if !errors.Is(tErr, nori.ErrNotFound) {
+			return tErr
+		}
+
+		recs, txErr := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindToolCall})
+		if txErr != nil {
+			return txErr
+		}
+		for _, rec := range recs {
+			var tc nori.ToolCallRecord
+			if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+				continue
+			}
+			if tc.TaskID == taskID {
+				out = append(out, tc)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		if out[i].Step != out[j].Step {
+			return out[i].Step < out[j].Step
+		}
+		if out[i].CallID != out[j].CallID {
+			return out[i].CallID < out[j].CallID
+		}
+		return out[i].IdempotencyKey < out[j].IdempotencyKey
+	})
+	return out, nil
+}
+
+// ListAllToolCalls returns persisted ToolCallRecords visible in scope, ordered
+// newest-first and optionally capped at limit.
+func (r *Runner) ListAllToolCalls(ctx context.Context, scope nori.Scope, limit int) ([]nori.ToolCallRecord, error) {
+	if r == nil || r.cfg.Store == nil {
+		return nil, errors.New("task: runner store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+
+	var out []nori.ToolCallRecord
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		taskAuth := make(map[string]bool)
+		if !scope.IsAdmin {
+			taskRecs, tErr := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindTask})
+			if tErr != nil {
+				return tErr
+			}
+			for _, rec := range taskRecs {
+				var tr nori.TaskRun
+				if uErr := json.Unmarshal(rec.Payload, &tr); uErr != nil {
+					continue
+				}
+				taskAuth[tr.ID] = authorizeTaskRead(scope, tr)
+			}
+		}
+
+		recs, txErr := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindToolCall})
+		if txErr != nil {
+			return txErr
+		}
+		out = make([]nori.ToolCallRecord, 0, len(recs))
+		for _, rec := range recs {
+			var tc nori.ToolCallRecord
+			if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+				continue
+			}
+			if !scope.IsAdmin {
+				if allowed, known := taskAuth[tc.TaskID]; known && !allowed {
+					continue
+				}
+			}
+			out = append(out, tc)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.After(out[j].CreatedAt)
+		}
+		return out[i].IdempotencyKey < out[j].IdempotencyKey
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+// GetToolCall loads a single ToolCallRecord by IdempotencyKey (operation_id) or CallID.
+func (r *Runner) GetToolCall(ctx context.Context, scope nori.Scope, id string) (nori.ToolCallRecord, error) {
+	if r == nil || r.cfg.Store == nil {
+		return nori.ToolCallRecord{}, errors.New("task: runner store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return nori.ToolCallRecord{}, err
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nori.ToolCallRecord{}, fmt.Errorf("%w: tool call id is required", nori.ErrInvalidID)
+	}
+
+	var out nori.ToolCallRecord
+	var found bool
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		if rec, gErr := tx.GetRecord(ctx, store.KindToolCall, id); gErr == nil {
+			var tc nori.ToolCallRecord
+			if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+				return fmt.Errorf("task: decode tool call %q: %w", id, uErr)
+			}
+			out = tc
+			found = true
+		} else if !errors.Is(gErr, nori.ErrNotFound) {
+			return gErr
+		}
+
+		if !found {
+			recs, lErr := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindToolCall})
+			if lErr != nil {
+				return lErr
+			}
+			for _, rec := range recs {
+				var tc nori.ToolCallRecord
+				if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+					continue
+				}
+				if tc.IdempotencyKey == id || tc.CallID == id {
+					out = tc
+					found = true
+					break
+				}
+			}
+		}
+		if !found {
+			return nori.ErrNotFound
+		}
+
+		if !scope.IsAdmin && out.TaskID != "" {
+			if tr, _, tErr := getTaskTx(ctx, tx, out.TaskID); tErr == nil {
+				if !authorizeTaskRead(scope, tr) {
+					return nori.ErrUnauthorized
+				}
+			} else if !errors.Is(tErr, nori.ErrNotFound) {
+				return tErr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nori.ToolCallRecord{}, err
+	}
+	return out, nil
+}
+
 func authorizeTaskRead(scope nori.Scope, tr nori.TaskRun) bool {
 	if scope.IsAdmin {
 		return true
@@ -639,6 +1200,15 @@ func (r *Runner) cancelChildSubtasksTx(ctx context.Context, tx store.Tx, scope n
 			if _, err := r.appendTaskEvent(ctx, tx, child, "task.cancelled", map[string]any{
 				"task_id":        child.ID,
 				"parent_task_id": child.ParentTaskID,
+				"reason":         "parent_stopped",
+			}, now); err != nil {
+				return err
+			}
+			if err := r.enqueueTaskOutboxTx(ctx, tx, child, "task.cancelled", prefixedOutboxID("outbox_task_cancel_", child.ID), map[string]any{
+				"task_id":        child.ID,
+				"task_title":     child.Title,
+				"parent_task_id": child.ParentTaskID,
+				"status":         child.Status,
 				"reason":         "parent_stopped",
 			}, now); err != nil {
 				return err

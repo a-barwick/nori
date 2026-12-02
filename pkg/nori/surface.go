@@ -43,6 +43,11 @@ type FormattingConfig struct {
 	MaxInlineWords int `json:"max_inline_words,omitempty"`
 	// FormatInstructions holds optional host-supplied output format rules.
 	FormatInstructions string `json:"format_instructions,omitempty"`
+	// StripStreamTags lists XML-like tag names whose opening/closing markup is
+	// stripped and held back during live token.delta streaming so raw markup
+	// never flashes mid-stream. When empty and SupportsCards is true, structured
+	// card tags are stripped automatically during streaming.
+	StripStreamTags []string `json:"strip_stream_tags,omitempty"`
 	// ExtractParts optionally extracts opaque structured message parts out of
 	// assistant prose during turn settlement, task completion, and host-posted
 	// assistant messages without coupling nori to host-specific markup syntax.
@@ -150,7 +155,18 @@ type ExtensionTool struct {
 	Destructive bool
 	// UntrustedOutput marks tools whose output taints the task run (e.g. web search/fetch).
 	UntrustedOutput bool
-	Handler         func(ctx context.Context, call ToolCallContext, args json.RawMessage) (json.RawMessage, error)
+	// Capability groups related tools under a named capability for capability_load.
+	Capability string
+	// CapabilityTitle is a human-readable title for the capability group.
+	CapabilityTitle string
+	// CapabilityInstructions holds optional usage guidance returned by capability_load.
+	CapabilityInstructions string
+	// Discoverable defers exposing this tool's full schema in TaskRunner until
+	// capability_load is called for its capability.
+	Discoverable bool
+	// Source identifies the host extension or integration providing this tool.
+	Source  string
+	Handler func(ctx context.Context, call ToolCallContext, args json.RawMessage) (json.RawMessage, error)
 }
 
 // DirectTurnEligible reports whether t is permitted to run inline inside a
@@ -167,17 +183,173 @@ type Extension interface {
 	Tools(ctx context.Context, scope Scope) ([]ExtensionTool, error)
 }
 
+// PermissionDecision is the outcome of evaluating permissions for a tool invocation.
+type PermissionDecision string
+
+const (
+	PermissionAllow PermissionDecision = "allow"
+	PermissionAsk   PermissionDecision = "ask"
+	PermissionDeny  PermissionDecision = "deny"
+)
+
+// PermissionCheckRequest supplies context for evaluating whether an extension
+// tool invocation is allowed, denied, or requires user approval/input.
+type PermissionCheckRequest struct {
+	Scope       Scope           `json:"scope"`
+	Task        TaskRun         `json:"task"`
+	Tool        ExtensionTool   `json:"-"`
+	ToolName    string          `json:"tool_name"`
+	CallID      string          `json:"call_id"`
+	Step        int             `json:"step"`
+	EffectClass EffectClass     `json:"effect_class"`
+	Arguments   json.RawMessage `json:"arguments,omitempty"`
+	Tainted     bool            `json:"tainted,omitempty"`
+}
+
+// PermissionCheckResult is returned by Surface.PermissionEvaluator to allow,
+// deny, or pause a tool call for user approval/interaction with structured metadata.
+type PermissionCheckResult struct {
+	Decision     PermissionDecision   `json:"decision"`
+	Reason       string               `json:"reason,omitempty"`
+	Kind         string               `json:"kind,omitempty"`
+	Prompt       string               `json:"prompt,omitempty"`
+	InputType    string               `json:"input_type,omitempty"`
+	Options      []string             `json:"options,omitempty"`
+	OptionItems  []TaskQuestionOption `json:"option_items,omitempty"`
+	ActionDigest string               `json:"action_digest,omitempty"`
+	Metadata     json.RawMessage      `json:"metadata,omitempty"`
+	RuleID       string               `json:"rule_id,omitempty"`
+}
+
+// PermissionEvaluator allows a host surface to evaluate scoped standing
+// permissions, compute action digests, and supply structured interaction
+// payload metadata before an extension tool runs.
+type PermissionEvaluator interface {
+	Evaluate(ctx context.Context, req PermissionCheckRequest) (PermissionCheckResult, error)
+}
+
+// TaskPauseHook is an optional synchronous callback invoked after a TaskRun
+// durably transitions to TaskNeedsInput. Durable task.needs_input events are
+// also enqueued in nori_outbox for at-least-once TurnObserver delivery.
+type TaskPauseHook interface {
+	OnTaskNeedsInput(ctx context.Context, task TaskRun, question TaskQuestion) error
+}
+
+// UploadInspectRequest specifies an attachment inspection query (e.g. image/vision).
+type UploadInspectRequest struct {
+	Scope      Scope          `json:"scope"`
+	TaskID     string         `json:"task_id"`
+	UploadID   string         `json:"upload_id"`
+	Attachment AttachmentMeta `json:"attachment"`
+	Question   string         `json:"question"`
+}
+
+// UploadInspectResult holds the untrusted answer returned from inspecting an upload.
+type UploadInspectResult struct {
+	UploadID    string          `json:"upload_id"`
+	Answer      string          `json:"answer"`
+	ContentType string          `json:"content_type,omitempty"`
+	Metadata    json.RawMessage `json:"metadata,omitempty"`
+}
+
+// UploadReadTextRequest specifies a byte-paged text read of an attached file.
+type UploadReadTextRequest struct {
+	Scope      Scope          `json:"scope"`
+	TaskID     string         `json:"task_id"`
+	UploadID   string         `json:"upload_id"`
+	Attachment AttachmentMeta `json:"attachment"`
+	Offset     int            `json:"offset,omitempty"`
+	Limit      int            `json:"limit,omitempty"`
+}
+
+// UploadReadTextResult holds a UTF-8 safe page of text read from an upload.
+type UploadReadTextResult struct {
+	UploadID    string `json:"upload_id"`
+	Name        string `json:"name,omitempty"`
+	ContentType string `json:"content_type,omitempty"`
+	Text        string `json:"text"`
+	Offset      int    `json:"offset"`
+	NextOffset  int    `json:"next_offset,omitempty"`
+	TotalBytes  int    `json:"total_bytes"`
+	Truncated   bool   `json:"truncated"`
+}
+
+// UploadInspector provides host-backed attachment inspection and text reading
+// for inner-loop upload_inspect and upload_read_text tools.
+type UploadInspector interface {
+	InspectUpload(ctx context.Context, req UploadInspectRequest) (UploadInspectResult, error)
+	ReadUploadText(ctx context.Context, req UploadReadTextRequest) (UploadReadTextResult, error)
+}
+
+// ResultListRequest filters saved task results returned by ResultStore.
+type ResultListRequest struct {
+	Scope  Scope  `json:"scope"`
+	Query  string `json:"query,omitempty"`
+	Tag    string `json:"tag,omitempty"`
+	TaskID string `json:"task_id,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+}
+
+// ResultSummary is a compact metadata summary of a saved result.
+type ResultSummary struct {
+	ID          string    `json:"id"`
+	TaskID      string    `json:"task_id,omitempty"`
+	Kind        string    `json:"kind,omitempty"`
+	Title       string    `json:"title,omitempty"`
+	ContentType string    `json:"content_type,omitempty"`
+	SizeBytes   int64     `json:"size_bytes,omitempty"`
+	Preview     string    `json:"preview,omitempty"`
+	URL         string    `json:"url,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ResultReadRequest reads a saved result by ResultID or TaskID with optional byte paging.
+type ResultReadRequest struct {
+	Scope    Scope  `json:"scope"`
+	ResultID string `json:"result_id,omitempty"`
+	TaskID   string `json:"task_id,omitempty"`
+	Offset   int    `json:"offset,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
+}
+
+// ResultReadResult holds a UTF-8 safe page of saved result text and metadata.
+type ResultReadResult struct {
+	ResultID   string    `json:"result_id,omitempty"`
+	TaskID     string    `json:"task_id,omitempty"`
+	Kind       string    `json:"kind,omitempty"`
+	Title      string    `json:"title,omitempty"`
+	URL        string    `json:"url,omitempty"`
+	Text       string    `json:"text"`
+	Offset     int       `json:"offset"`
+	NextOffset int       `json:"next_offset,omitempty"`
+	TotalBytes int       `json:"total_bytes"`
+	Truncated  bool      `json:"truncated"`
+	CreatedAt  time.Time `json:"created_at,omitempty"`
+}
+
+// ResultStore provides host-backed saved result search and reading for
+// inner-loop result_list and result_read tools.
+type ResultStore interface {
+	ListResults(ctx context.Context, req ResultListRequest) ([]ResultSummary, error)
+	ReadResult(ctx context.Context, req ResultReadRequest) (ResultReadResult, error)
+}
+
 // Surface configures host identity, knowledge, formatting, models, quotas,
-// advisory context providers, durable turn observers, built-in skills, and extensions.
+// advisory context providers, durable turn observers, built-in skills,
+// extensions, and optional host hooks.
 type Surface struct {
-	Identity         string
-	SurfaceKnowledge string
-	Formatting       FormattingConfig
-	Capabilities     []string
-	BuiltinSkills    []Skill
-	ModelResolver    ModelResolver
-	QuotaGate        QuotaGate
-	ContextProviders []ContextProvider
-	TurnObservers    []TurnObserver
-	Extensions       []Extension
+	Identity            string
+	SurfaceKnowledge    string
+	Formatting          FormattingConfig
+	Capabilities        []string
+	BuiltinSkills       []Skill
+	ModelResolver       ModelResolver
+	QuotaGate           QuotaGate
+	ContextProviders    []ContextProvider
+	TurnObservers       []TurnObserver
+	Extensions          []Extension
+	PermissionEvaluator PermissionEvaluator
+	TaskPauseHook       TaskPauseHook
+	UploadInspector     UploadInspector
+	ResultStore         ResultStore
 }
