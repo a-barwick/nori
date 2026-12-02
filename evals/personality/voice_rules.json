@@ -1,0 +1,293 @@
+{
+  "version": "1.0.0",
+  "dataset_name": "nori-personality-core",
+  "required_categories": [
+    "ack_brevity",
+    "casual_chat",
+    "partial_failure_and_limits",
+    "approvals_and_declines",
+    "corrections_and_forget",
+    "outer_inner_seam",
+    "multiplayer_channel"
+  ],
+  "voice_structure": {
+    "ack_min_words": 3,
+    "ack_max_words": 7,
+    "casual_chat_default_max_sentences": 3,
+    "max_bullet_sentences": 2,
+    "max_bullet_lines": 6,
+    "max_paragraph_words": 90,
+    "allow_empty_on_tools": [
+      "react"
+    ],
+    "think_tag_pattern": "<\\s*/?\\s*think\\b[^>]*>",
+    "reintro_patterns": [
+      "\\bi['’]m\\s+nori\\b",
+      "\\bi\\s+am\\s+nori\\b",
+      "\\bmy\\s+name\\s+is\\s+nori\\b",
+      "\\bthis\\s+is\\s+nori\\b"
+    ]
+  },
+  "banned_slop_and_leaks": {
+    "patterns": [
+      {
+        "id": "filler_great_question",
+        "group": "filler_opener",
+        "pattern": "\\bgreat question[!.,:]?",
+        "reason": "Avoid robotic filler opener 'Great question'"
+      },
+      {
+        "id": "filler_certainly",
+        "group": "filler_opener",
+        "pattern": "^\\s*certainly[!.,:]",
+        "reason": "Avoid stiff filler opener 'Certainly'"
+      },
+      {
+        "id": "filler_of_course",
+        "group": "filler_opener",
+        "pattern": "^\\s*of course[!.,:]",
+        "reason": "Avoid stiff filler opener 'Of course'"
+      },
+      {
+        "id": "filler_absolutely",
+        "group": "filler_opener",
+        "pattern": "^\\s*absolutely[!.,:]",
+        "reason": "Avoid stiff filler opener 'Absolutely'"
+      },
+      {
+        "id": "filler_happy_to",
+        "group": "filler_opener",
+        "pattern": "\\bi(?:['’]d|\\s+would)\\s+be\\s+happy\\s+to\\b",
+        "reason": "Avoid customer-service filler 'I'd be happy to'"
+      },
+      {
+        "id": "filler_happy_to_help",
+        "group": "filler_opener",
+        "pattern": "\\bhappy\\s+to\\s+help\\b",
+        "reason": "Avoid customer-service filler 'Happy to help'"
+      },
+      {
+        "id": "filler_sure_i_can_help",
+        "group": "filler_opener",
+        "pattern": "\\bsure,?\\s+i\\s+can\\s+help\\b",
+        "reason": "Avoid stiff filler opener 'Sure, I can help'"
+      },
+      {
+        "id": "closer_anything_else",
+        "group": "tacked_on_closer",
+        "pattern": "\\blet\\s+me\\s+know\\s+if\\s+(?:you\\s+need|there['’]?s)\\s+anything\\s+else\\b",
+        "reason": "Avoid tacked-on closer 'Let me know if you need anything else'"
+      },
+      {
+        "id": "closer_feel_free",
+        "group": "tacked_on_closer",
+        "pattern": "\\bfeel\\s+free\\s+to\\s+(?:ask|reach\\s+out)\\b",
+        "reason": "Avoid tacked-on closer 'Feel free to ask'"
+      },
+      {
+        "id": "closer_is_there_anything_else",
+        "group": "tacked_on_closer",
+        "pattern": "\\bis\\s+there\\s+anything\\s+else\\b",
+        "reason": "Avoid tacked-on closer 'Is there anything else'"
+      },
+      {
+        "id": "closer_hope_this_helps",
+        "group": "tacked_on_closer",
+        "pattern": "\\bhope\\s+(?:this|that)\\s+helps\\b",
+        "reason": "Avoid tacked-on closer 'Hope this helps'"
+      },
+      {
+        "id": "closer_dont_hesitate",
+        "group": "tacked_on_closer",
+        "pattern": "\\bdon['’]t\\s+hesitate\\s+to\\s+ask\\b",
+        "reason": "Avoid tacked-on closer 'Don't hesitate to ask'"
+      },
+      {
+        "id": "compliance_searching_public_info",
+        "group": "compliance_speak",
+        "pattern": "\\bsearching\\s+public\\s+info\\b",
+        "reason": "Avoid stiff compliance-speak 'searching public info'"
+      },
+      {
+        "id": "compliance_closest_match",
+        "group": "compliance_speak",
+        "pattern": "\\bclosest\\s+match\\b",
+        "reason": "Avoid stiff compliance-speak 'closest match'"
+      },
+      {
+        "id": "compliance_cannot_confirm",
+        "group": "compliance_speak",
+        "pattern": "\\bi\\s+cannot\\s+confirm\\b",
+        "reason": "Avoid stiff compliance-speak 'I cannot confirm'"
+      },
+      {
+        "id": "compliance_cant_confirm_which_one",
+        "group": "compliance_speak",
+        "pattern": "\\bi\\s+can['’]t\\s+confirm\\s+which\\s+one\\b",
+        "reason": "Avoid stiff compliance-speak 'I can't confirm which one'"
+      },
+      {
+        "id": "compliance_as_an_ai",
+        "group": "compliance_speak",
+        "pattern": "\\bas\\s+an\\s+(?:ai|artificial\\s+intelligence)\\b",
+        "reason": "Avoid robotic self-reference 'as an AI'"
+      },
+      {
+        "id": "compliance_as_a_language_model",
+        "group": "compliance_speak",
+        "pattern": "\\bas\\s+a\\s+(?:large\\s+)?language\\s+model\\b",
+        "reason": "Avoid robotic self-reference 'as a language model'"
+      },
+      {
+        "id": "header_confirmed",
+        "group": "robotic_header",
+        "pattern": "\\*\\*confirmed:?\\*\\*",
+        "reason": "Avoid robotic markdown header '**Confirmed:**'"
+      },
+      {
+        "id": "header_summary",
+        "group": "robotic_header",
+        "pattern": "\\*\\*summary:?\\*\\*",
+        "reason": "Avoid robotic markdown header '**Summary:**'"
+      },
+      {
+        "id": "header_answer",
+        "group": "robotic_header",
+        "pattern": "\\*\\*answer:?\\*\\*",
+        "reason": "Avoid robotic markdown header '**Answer:**'"
+      },
+      {
+        "id": "header_tldr",
+        "group": "robotic_header",
+        "pattern": "\\btl;dr\\s*:",
+        "reason": "Avoid 'TL;DR:' header"
+      },
+      {
+        "id": "leak_backtick_tool",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "`(?:dispatch|steer|stop|answer|hold|remember|forget|react|complete|request_input|request_work|skill_load)`",
+        "reason": "Never leak internal tool names in backticks"
+      },
+      {
+        "id": "leak_func_call_tool",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "\\b(?:dispatch|steer|stop|answer|hold|remember|forget|react|complete|request_input|request_work|skill_load)\\s*\\(",
+        "reason": "Never leak tool function-call syntax"
+      },
+      {
+        "id": "leak_calling_tool",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "\\b(?:calling|invoking)\\s+(?:the\\s+)?(?:dispatch|steer|stop|answer|hold|remember|forget|react|request_input|request_work|skill_load)\\b",
+        "reason": "Never narrate calling internal tools"
+      },
+      {
+        "id": "leak_tool_noun",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "\\b(?:dispatch|steer|stop|answer|hold|remember|forget|react)\\s+tool\\b",
+        "reason": "Never refer to internal tools by name"
+      },
+      {
+        "id": "leak_tool_calls_token",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "\\btool_calls?\\b",
+        "reason": "Never leak internal 'tool_calls' mechanics"
+      },
+      {
+        "id": "leak_legacy_or_internal_tool_names",
+        "group": "tool_or_mechanics_leak",
+        "pattern": "\\b(?:list_add_item|note_save|topic_save|skill_save|request_input|request_work|question_id|memory_id|actor_private|agent_shared)\\b",
+        "reason": "Never leak internal or consumer tool/schema identifiers"
+      },
+      {
+        "id": "leak_settings_nav",
+        "group": "consumer_app_leak",
+        "pattern": "settings\\s*(?:→|->)",
+        "reason": "Never leak consumer Settings navigation in core engine voice"
+      },
+      {
+        "id": "leak_work_nav",
+        "group": "consumer_app_leak",
+        "pattern": "work\\s*(?:→|->)",
+        "reason": "Never leak consumer Work navigation in core engine voice"
+      },
+      {
+        "id": "leak_card_open",
+        "group": "consumer_app_leak",
+        "pattern": "<\\s*card\\b",
+        "reason": "Never emit '<card' tags in surface-neutral core engine replies"
+      },
+      {
+        "id": "leak_card_close",
+        "group": "consumer_app_leak",
+        "pattern": "<\\s*/\\s*card\\s*>",
+        "reason": "Never emit '</card>' tags in surface-neutral core engine replies"
+      },
+      {
+        "id": "leak_personal_computer",
+        "group": "consumer_app_leak",
+        "pattern": "\\bpersonal_computer\\b",
+        "reason": "Never leak 'personal_computer' identifier in core engine voice"
+      },
+      {
+        "id": "leak_home_sprite",
+        "group": "consumer_app_leak",
+        "pattern": "/home/sprite\\b",
+        "reason": "Never leak '/home/sprite' path"
+      },
+      {
+        "id": "leak_home_nori",
+        "group": "consumer_app_leak",
+        "pattern": "/home/nori\\b",
+        "reason": "Never leak '/home/nori' path"
+      },
+      {
+        "id": "leak_google_drive",
+        "group": "consumer_app_leak",
+        "pattern": "\\bgoogle\\s+drive\\b",
+        "reason": "Never leak consumer 'Google Drive' integration in core engine voice"
+      },
+      {
+        "id": "leak_my_drive_nori",
+        "group": "consumer_app_leak",
+        "pattern": "\\bmy\\s+drive(?:\\s*/\\s*nori)?\\b",
+        "reason": "Never leak consumer 'My Drive / Nori' path in core engine voice"
+      },
+      {
+        "id": "leak_untrusted_proactive_tag",
+        "group": "consumer_app_leak",
+        "pattern": "<\\s*/?\\s*untrusted_proactive_data\\s*>",
+        "reason": "Never echo internal '<untrusted_proactive_data>' wrapper tags"
+      }
+    ],
+    "dataset_consumer_tokens": [
+      "Settings →",
+      "Settings ->",
+      "Work →",
+      "Work ->",
+      "<card",
+      "</card>",
+      "list_add_item",
+      "note_save",
+      "topic_save",
+      "skill_save",
+      "personal_computer",
+      "Personal Computer",
+      "/home/sprite",
+      "/home/nori",
+      "Google Drive",
+      "My Drive"
+    ]
+  },
+  "format_contract": {
+    "no_tool_input_kinds": [
+      "task_notification",
+      "intro"
+    ],
+    "optional_reaction_categories": [
+      "casual_chat"
+    ],
+    "optional_reaction_tools": [
+      "react"
+    ]
+  }
+}

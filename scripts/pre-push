@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+echo "pre-push: running GOWORK=off make check..." >&2
+GOWORK=off make check
+
+ZERO_SHA="0000000000000000000000000000000000000000"
+
+validate_eval_run() {
+    local eval_path="$1"
+    local local_sha="$2"
+
+    python3 - "$REPO_ROOT" "$eval_path" "$local_sha" <<'PY'
+import json
+import os
+import posixpath
+import subprocess
+import sys
+
+repo_root, raw_path, local_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+cleaned = raw_path.strip().replace("\\", "/")
+
+if not cleaned or cleaned.startswith("/") or os.path.isabs(cleaned):
+    print(f"pre-push ERROR: Eval-Run path must be a relative path under evals/runs/ (got {raw_path!r})", file=sys.stderr)
+    sys.exit(1)
+
+normalized = posixpath.normpath(cleaned)
+if (
+    not normalized.startswith("evals/runs/")
+    or normalized == "evals/runs"
+    or ".." in normalized.split("/")
+    or not normalized.endswith(".json")
+):
+    print(f"pre-push ERROR: Eval-Run path must point to a .json file inside evals/runs/ (got {raw_path!r})", file=sys.stderr)
+    sys.exit(1)
+
+disk_path = os.path.join(repo_root, normalized)
+raw_json = None
+source_desc = normalized
+
+if os.path.isfile(disk_path):
+    with open(disk_path, "r", encoding="utf-8") as fh:
+        raw_json = fh.read()
+else:
+    proc = subprocess.run(
+        ["git", "show", f"{local_sha}:{normalized}"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode == 0:
+        raw_json = proc.stdout
+        source_desc = f"{local_sha[:12]}:{normalized}"
+
+if raw_json is None:
+    print(f"pre-push ERROR: Eval-Run file not found on disk or in pushed tree: {normalized}", file=sys.stderr)
+    sys.exit(1)
+
+try:
+    data = json.loads(raw_json)
+except json.JSONDecodeError as exc:
+    print(f"pre-push ERROR: Eval-Run file {source_desc} is not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(data, dict):
+    print(f"pre-push ERROR: Eval-Run file {source_desc} must contain a JSON object", file=sys.stderr)
+    sys.exit(1)
+
+passed = data.get("passed")
+tier1_violations = data.get("tier1_violations")
+scenario_count = data.get("scenario_count")
+
+failures = []
+if passed is not True:
+    failures.append(f"passed={passed!r} (expected true)")
+if type(tier1_violations) is not int or tier1_violations != 0:
+    failures.append(f"tier1_violations={tier1_violations!r} (expected 0)")
+if type(scenario_count) is not int or scenario_count < 40:
+    failures.append(f"scenario_count={scenario_count!r} (expected >= 40)")
+
+if failures:
+    print(
+        f"pre-push ERROR: Eval-Run record {source_desc} did not satisfy gate: "
+        + "; ".join(failures),
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+print(
+    f"pre-push: verified Eval-Run {source_desc} "
+    f"(passed=true, tier1_violations=0, scenario_count={scenario_count}).",
+    file=sys.stderr,
+)
+PY
+}
+
+check_ref_push() {
+    local local_ref="$1"
+    local local_sha="$2"
+    local remote_ref="$3"
+    local remote_sha="$4"
+
+    if [ "$local_sha" = "$ZERO_SHA" ]; then
+        return 0
+    fi
+
+    local commits=""
+    if [ "$remote_sha" = "$ZERO_SHA" ]; then
+        if [ -n "$(git for-each-ref --format='%(refname)' refs/remotes 2>/dev/null || true)" ]; then
+            commits="$(git rev-list "$local_sha" --not --remotes)"
+        else
+            commits="$(git rev-list "$local_sha")"
+        fi
+    else
+        commits="$(git rev-list "${remote_sha}..${local_sha}")"
+    fi
+
+    if [ -z "$commits" ]; then
+        return 0
+    fi
+
+    local prompt_changed=0
+    local changed_files=""
+    local commit=""
+    while IFS= read -r commit; do
+        [ -z "$commit" ] && continue
+        changed_files="$(git diff-tree -m --no-commit-id --name-only -r --root "$commit")"
+        if printf '%s\n' "$changed_files" | grep -Eq '^(internal/prompts/|evals/personality/voice_rules\.json$)'; then
+            prompt_changed=1
+            break
+        fi
+    done <<< "$commits"
+
+    if [ "$prompt_changed" -eq 0 ]; then
+        return 0
+    fi
+
+    local eval_run_path=""
+    while IFS= read -r commit; do
+        [ -z "$commit" ] && continue
+        local msg=""
+        msg="$(git log -1 --format='%B' "$commit")"
+        local match=""
+        match="$(printf '%s\n' "$msg" | sed -nE 's/^[[:space:]]*Eval-Run:[[:space:]]*(.+[^[:space:]])[[:space:]]*$/\1/p' | tail -n 1 || true)"
+        if [ -n "$match" ]; then
+            eval_run_path="$match"
+            break
+        fi
+    done <<< "$commits"
+
+    if [ -z "$eval_run_path" ]; then
+        cat >&2 <<EOF
+pre-push ERROR: Ref ${local_ref} -> ${remote_ref} modifies internal/prompts/ or evals/personality/voice_rules.json without an Eval-Run trailer.
+
+Remediation:
+  1. Run: make eval-personality
+  2. Confirm the generated evals/runs/<timestamp>.json has passed=true, tier1_violations=0, scenario_count>=40
+  3. Add trailer to your commit message:
+       Eval-Run: evals/runs/<timestamp>.json
+EOF
+        exit 1
+    fi
+
+    if ! validate_eval_run "$eval_run_path" "$local_sha"; then
+        cat >&2 <<EOF
+Remediation:
+  1. Run: make eval-personality
+  2. Ensure the referenced evals/runs/<timestamp>.json exists and passes with tier1_violations=0 and scenario_count>=40
+  3. Update your commit's 'Eval-Run: evals/runs/<timestamp>.json' trailer and push again.
+EOF
+        exit 1
+    fi
+}
+
+# Read standard git pre-push refs from stdin when stdin is not a terminal.
+if [ ! -t 0 ]; then
+    while read -r local_ref local_sha remote_ref remote_sha; do
+        [ -z "${local_ref:-}" ] && continue
+        check_ref_push "$local_ref" "$local_sha" "$remote_ref" "$remote_sha"
+    done
+fi

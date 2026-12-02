@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Static Checks & Voice Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run make check
+        run: make check
+
+  dst:
+    name: Deterministic Simulation Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run DST suite (500 seeds x 120 steps)
+        run: make dst
+
+  postgres:
+    name: Conformance & Postgres 18 Crash Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: nori
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 15432:5432
+        options: >-
+          --health-cmd="pg_isready -U nori -d postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Run dual-backend conformance suite
+        env:
+          NORI_TEST_POSTGRES_URL: postgres://nori@127.0.0.1:15432/postgres?sslmode=disable
+        run: make test-conformance
+      - name: Run Postgres 18 SIGKILL & contention suite
+        env:
+          NORI_TEST_POSTGRES_URL: postgres://nori@127.0.0.1:15432/postgres?sslmode=disable
+        run: make test-postgres

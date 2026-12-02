@@ -1,0 +1,28 @@
+{
+  "run_id": "20261201T063044Z",
+  "timestamp": "2026-12-01T06:30:44Z",
+  "dataset": "evals/personality/dataset.json",
+  "candidate_model": "inkling-2-mini:latest",
+  "judge_model": "inkling-2-mini:latest",
+  "temperature": 0,
+  "scenario_count": 40,
+  "calibration_runs": 3,
+  "self_consistency_run_scores": [
+    0.75,
+    0.75,
+    0.75
+  ],
+  "self_consistency_mean": 0.75,
+  "self_consistency_stddev": 0,
+  "self_consistency_tie_rate": 1,
+  "candidate_mean_scores": [
+    0.425,
+    0.425,
+    0.425
+  ],
+  "candidate_mean": 0.425,
+  "candidate_stddev": 0,
+  "flip_rate": 0,
+  "raw_threshold": 0.345,
+  "pass_threshold": 0.4
+}
