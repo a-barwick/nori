@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/a-barwick/nori/internal/store"
@@ -251,7 +252,19 @@ func InvokeDurable(
 		return record, nori.ErrNonRetryableEffect
 	}
 
-	result, handlerErr := tool.Handler(ctx, call, args)
+	var partsMu sync.Mutex
+	var emittedParts []json.RawMessage
+	execCall := nori.WithPartEmitter(call, func(part json.RawMessage) {
+		cp := cloneRawJSON(part)
+		if len(cp) == 0 {
+			return
+		}
+		partsMu.Lock()
+		emittedParts = append(emittedParts, cp)
+		partsMu.Unlock()
+	})
+
+	result, handlerErr := tool.Handler(ctx, execCall, args)
 
 	completedAt := now
 	record.CompletedAt = &completedAt
@@ -259,10 +272,21 @@ func InvokeDurable(
 		record.Status = nori.ToolCallFailed
 		record.Error = handlerErr.Error()
 		record.Result = nil
+		record.Parts = nil
 	} else {
 		record.Status = nori.ToolCallSucceeded
 		record.Error = ""
 		record.Result = normalizeRawJSON(result)
+		partsMu.Lock()
+		if len(emittedParts) > 0 {
+			record.Parts = make([]json.RawMessage, len(emittedParts))
+			for i, p := range emittedParts {
+				record.Parts[i] = cloneRawJSON(p)
+			}
+		} else {
+			record.Parts = nil
+		}
+		partsMu.Unlock()
 	}
 
 	payload, err := json.Marshal(record)

@@ -37,18 +37,19 @@ type AttachmentMeta struct {
 
 // Input represents a single user message or notification queued for a conversation.
 type Input struct {
-	ID             string           `json:"id"`
-	NamespaceID    string           `json:"namespace_id"`
-	AgentID        string           `json:"agent_id"`
-	ConversationID string           `json:"conversation_id"`
-	ActorID        string           `json:"actor_id"`
-	ActorName      string           `json:"actor_name,omitempty"`
-	Kind           string           `json:"kind,omitempty"` // "user", "task_notification", "work_request", "intro"
-	Text           string           `json:"text"`
-	Attachments    []AttachmentMeta `json:"attachments,omitempty"`
-	IdempotencyKey string           `json:"idempotency_key,omitempty"`
-	Priority       string           `json:"priority,omitempty"` // "normal" or "low"
-	CreatedAt      time.Time        `json:"created_at"`
+	ID             string            `json:"id"`
+	NamespaceID    string            `json:"namespace_id"`
+	AgentID        string            `json:"agent_id"`
+	ConversationID string            `json:"conversation_id"`
+	ActorID        string            `json:"actor_id"`
+	ActorName      string            `json:"actor_name,omitempty"`
+	Kind           string            `json:"kind,omitempty"` // "user", "task_notification", "work_request", "intro"
+	Text           string            `json:"text"`
+	Parts          []json.RawMessage `json:"parts,omitempty"`
+	Attachments    []AttachmentMeta  `json:"attachments,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	Priority       string            `json:"priority,omitempty"` // "normal" or "low"
+	CreatedAt      time.Time         `json:"created_at"`
 }
 
 // MessageRole identifies the speaker of a persisted conversation message.
@@ -88,17 +89,18 @@ type MessageReaction struct {
 
 // Message is a persisted message inside a conversation.
 type Message struct {
-	ID             string           `json:"id"`
-	TurnID         string           `json:"turn_id,omitempty"`
-	ConversationID string           `json:"conversation_id"`
-	ActorID        string           `json:"actor_id,omitempty"`
-	ActorName      string           `json:"actor_name,omitempty"`
-	Role           MessageRole      `json:"role"`
-	Text           string           `json:"text"`
-	Status         MessageStatus    `json:"status,omitempty"`
-	Reaction       *MessageReaction `json:"reaction,omitempty"`
-	Error          *MessageError    `json:"error,omitempty"`
-	CreatedAt      time.Time        `json:"created_at"`
+	ID             string            `json:"id"`
+	TurnID         string            `json:"turn_id,omitempty"`
+	ConversationID string            `json:"conversation_id"`
+	ActorID        string            `json:"actor_id,omitempty"`
+	ActorName      string            `json:"actor_name,omitempty"`
+	Role           MessageRole       `json:"role"`
+	Text           string            `json:"text"`
+	Parts          []json.RawMessage `json:"parts,omitempty"`
+	Status         MessageStatus     `json:"status,omitempty"`
+	Reaction       *MessageReaction  `json:"reaction,omitempty"`
+	Error          *MessageError     `json:"error,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
 }
 
 // TurnStatus tracks the lifecycle of a single conversation turn.
@@ -114,22 +116,23 @@ const (
 
 // Turn records the execution and settlement of one Input.
 type Turn struct {
-	ID                 string          `json:"id"`
-	InputID            string          `json:"input_id"`
-	NamespaceID        string          `json:"namespace_id"`
-	AgentID            string          `json:"agent_id"`
-	ConversationID     string          `json:"conversation_id"`
-	ActorID            string          `json:"actor_id"`
-	ActorName          string          `json:"actor_name,omitempty"`
-	Status             TurnStatus      `json:"status"`
-	AssistantMessageID string          `json:"assistant_message_id,omitempty"`
-	ReplyText          string          `json:"reply_text,omitempty"`
-	ToolCalls          []ModelToolCall `json:"tool_calls,omitempty"`
-	Commands           []TaskCommand   `json:"commands,omitempty"`
-	MemoryExtracted    bool            `json:"memory_extracted,omitempty"`
-	Error              *MessageError   `json:"error,omitempty"`
-	CreatedAt          time.Time       `json:"created_at"`
-	SettledAt          *time.Time      `json:"settled_at,omitempty"`
+	ID                 string            `json:"id"`
+	InputID            string            `json:"input_id"`
+	NamespaceID        string            `json:"namespace_id"`
+	AgentID            string            `json:"agent_id"`
+	ConversationID     string            `json:"conversation_id"`
+	ActorID            string            `json:"actor_id"`
+	ActorName          string            `json:"actor_name,omitempty"`
+	Status             TurnStatus        `json:"status"`
+	AssistantMessageID string            `json:"assistant_message_id,omitempty"`
+	ReplyText          string            `json:"reply_text,omitempty"`
+	Parts              []json.RawMessage `json:"parts,omitempty"`
+	ToolCalls          []ModelToolCall   `json:"tool_calls,omitempty"`
+	Commands           []TaskCommand     `json:"commands,omitempty"`
+	MemoryExtracted    bool              `json:"memory_extracted,omitempty"`
+	Error              *MessageError     `json:"error,omitempty"`
+	CreatedAt          time.Time         `json:"created_at"`
+	SettledAt          *time.Time        `json:"settled_at,omitempty"`
 }
 
 // CoreMemory is Layer 1 durable memory with audience-safe provenance and
@@ -277,11 +280,12 @@ type TaskEvidence struct {
 
 // TaskOutcome holds the structured completion result of a task.
 type TaskOutcome struct {
-	Answer             string         `json:"answer"`
-	Evidence           []TaskEvidence `json:"evidence,omitempty"`
-	Unmet              []string       `json:"unmet,omitempty"`
-	Incomplete         bool           `json:"incomplete,omitempty"`
-	OutcomeUnavailable bool           `json:"outcome_unavailable,omitempty"`
+	Answer             string            `json:"answer"`
+	Parts              []json.RawMessage `json:"parts,omitempty"`
+	Evidence           []TaskEvidence    `json:"evidence,omitempty"`
+	Unmet              []string          `json:"unmet,omitempty"`
+	Incomplete         bool              `json:"incomplete,omitempty"`
+	OutcomeUnavailable bool              `json:"outcome_unavailable,omitempty"`
 }
 
 // TaskRun represents a background task executed by TaskRunner.
@@ -325,18 +329,19 @@ const (
 
 // ToolCallRecord persists an idempotent tool execution record for crash recovery.
 type ToolCallRecord struct {
-	IdempotencyKey string          `json:"idempotency_key"`
-	TaskID         string          `json:"task_id"`
-	Step           int             `json:"step"`
-	CallID         string          `json:"call_id"`
-	ToolName       string          `json:"tool_name"`
-	EffectClass    EffectClass     `json:"effect_class"`
-	Arguments      json.RawMessage `json:"arguments,omitempty"`
-	Status         ToolCallStatus  `json:"status"`
-	Result         json.RawMessage `json:"result,omitempty"`
-	Error          string          `json:"error,omitempty"`
-	CreatedAt      time.Time       `json:"created_at"`
-	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key"`
+	TaskID         string            `json:"task_id"`
+	Step           int               `json:"step"`
+	CallID         string            `json:"call_id"`
+	ToolName       string            `json:"tool_name"`
+	EffectClass    EffectClass       `json:"effect_class"`
+	Arguments      json.RawMessage   `json:"arguments,omitempty"`
+	Status         ToolCallStatus    `json:"status"`
+	Result         json.RawMessage   `json:"result,omitempty"`
+	Parts          []json.RawMessage `json:"parts,omitempty"`
+	Error          string            `json:"error,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	CompletedAt    *time.Time        `json:"completed_at,omitempty"`
 }
 
 // Event is an ordered cross-process event stored in nori_events for SSE replay.
@@ -494,5 +499,7 @@ type Skill struct {
 	Description string    `json:"description"`
 	Body        string    `json:"body"`
 	Enabled     bool      `json:"enabled"`
+	Builtin     bool      `json:"builtin,omitempty"`
+	Customized  bool      `json:"customized,omitempty"`
 	UpdatedAt   time.Time `json:"updated_at"`
 }

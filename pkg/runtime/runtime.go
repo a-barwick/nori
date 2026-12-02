@@ -236,19 +236,21 @@ func New(st *StoreHandle, surface nori.Surface, opts Options) (*Runtime, error) 
 	})
 
 	permSvc := permissions.NewService(st.inner, clock)
-	skillSvc := skills.NewService(st.inner, clock)
+	skillSvc := skills.NewService(st.inner, clock, surface.BuiltinSkills...)
 	extReg := extensions.NewRegistry(surface.Extensions...)
 	memSvc := memory.NewService(st.inner, guard, clock, idGen)
 
 	convRunner := conversation.NewRunner(conversation.Config{
-		Store:    st.inner,
-		Guard:    guard,
-		Memory:   memSvc,
-		Skills:   skillSvc,
-		Surface:  surface,
-		Clock:    clock,
-		IDGen:    idGen,
-		LeaseTTL: leaseTTL,
+		Store:       st.inner,
+		Guard:       guard,
+		Memory:      memSvc,
+		Skills:      skillSvc,
+		Permissions: permSvc,
+		Extensions:  extReg,
+		Surface:     surface,
+		Clock:       clock,
+		IDGen:       idGen,
+		LeaseTTL:    leaseTTL,
 	})
 
 	taskRunner := task.NewRunner(task.Config{
@@ -319,6 +321,24 @@ func (r *Runtime) ExecuteTurnSync(ctx context.Context, scope nori.Scope, audienc
 // and archives fromConvID.
 func (r *Runtime) PromoteConversation(ctx context.Context, scope nori.Scope, fromConvID, toConvID string) error {
 	return r.conversations.PromoteConversation(ctx, scope, fromConvID, toConvID, r.workerID)
+}
+
+// PostAssistantMessage atomically appends a host-generated assistant message
+// with optional opaque Parts and emits a message.created SSE event.
+func (r *Runtime) PostAssistantMessage(
+	ctx context.Context,
+	scope nori.Scope,
+	audience nori.Audience,
+	text string,
+	parts []json.RawMessage,
+) (nori.Message, error) {
+	return r.conversations.PostAssistantMessage(ctx, scope, audience, text, parts)
+}
+
+// ListMessages returns persisted messages for conversationID in chronological
+// order (or the last limit messages when limit > 0).
+func (r *Runtime) ListMessages(ctx context.Context, scope nori.Scope, conversationID string, limit int) ([]nori.Message, error) {
+	return r.conversations.ListMessages(ctx, scope, conversationID, limit)
 }
 
 // ReplayAndStreamEvents replays committed events after lastEventID and streams live
@@ -444,9 +464,16 @@ func (r *Runtime) ListSkills(ctx context.Context, scope nori.Scope, enabledOnly 
 	return r.skills.List(ctx, scope, enabledOnly)
 }
 
-// DeleteSkill removes a skill playbook by slug.
+// DeleteSkill removes a user-defined skill playbook by slug. Returns
+// nori.ErrBuiltinProtected when slug matches a host-supplied built-in skill.
 func (r *Runtime) DeleteSkill(ctx context.Context, scope nori.Scope, slug string) error {
 	return r.skills.Delete(ctx, scope, slug)
+}
+
+// ResetSkill resets a customized built-in skill back to its host-supplied
+// default and returns the default skill.
+func (r *Runtime) ResetSkill(ctx context.Context, scope nori.Scope, slug string) (nori.Skill, error) {
+	return r.skills.Reset(ctx, scope, slug)
 }
 
 // GetTask loads a TaskRun by ID.

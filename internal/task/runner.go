@@ -118,6 +118,7 @@ type pausedToolCall struct {
 type taskState struct {
 	History    []nori.ChatMessage `json:"history,omitempty"`
 	PausedTool *pausedToolCall    `json:"paused_tool,omitempty"`
+	ChildParts []json.RawMessage  `json:"child_parts,omitempty"`
 }
 
 // Dispatch creates a new background TaskRun, persists it inside tx, appends a

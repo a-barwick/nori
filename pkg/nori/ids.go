@@ -27,6 +27,7 @@ var (
 	ErrTaintedActionBlocked = errors.New("nori: destructive action blocked in tainted task run")
 	ErrApprovalRequired     = errors.New("nori: explicit approval required")
 	ErrBudgetExceeded       = errors.New("nori: spending budget exceeded")
+	ErrBuiltinProtected     = errors.New("nori: built-in skill cannot be deleted")
 )
 
 // Audience controls who participates in a conversation and which memories may

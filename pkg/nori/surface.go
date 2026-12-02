@@ -1,6 +1,7 @@
 package nori
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -42,6 +43,10 @@ type FormattingConfig struct {
 	MaxInlineWords int `json:"max_inline_words,omitempty"`
 	// FormatInstructions holds optional host-supplied output format rules.
 	FormatInstructions string `json:"format_instructions,omitempty"`
+	// ExtractParts optionally extracts opaque structured message parts out of
+	// assistant prose during turn settlement, task completion, and host-posted
+	// assistant messages without coupling nori to host-specific markup syntax.
+	ExtractParts func(text string) (cleanText string, parts []json.RawMessage) `json:"-"`
 }
 
 // ModelResolver resolves the model client, billing source, credentials, and
@@ -90,6 +95,45 @@ type ToolCallContext struct {
 	EffectClass    EffectClass `json:"effect_class"`
 	Tainted        bool        `json:"tainted"`
 	Now            time.Time   `json:"now"`
+
+	partEmitter func(json.RawMessage)
+}
+
+// WithPartEmitter returns a shallow copy of call wired to emit opaque message
+// parts to emit when the tool handler calls EmitPart or AttachParts.
+func WithPartEmitter(call ToolCallContext, emit func(json.RawMessage)) ToolCallContext {
+	call.partEmitter = emit
+	return call
+}
+
+// EmitPart emits one opaque JSON message part to be persisted with the tool
+// execution and attached to the settled assistant message. Invalid or empty
+// JSON payloads are ignored; valid payloads are defensively deep-copied.
+func (c ToolCallContext) EmitPart(part json.RawMessage) {
+	if c.partEmitter == nil {
+		return
+	}
+	trimmed := bytes.TrimSpace(part)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err == nil {
+		cp := make(json.RawMessage, buf.Len())
+		copy(cp, buf.Bytes())
+		c.partEmitter(cp)
+		return
+	}
+	cp := make(json.RawMessage, len(trimmed))
+	copy(cp, trimmed)
+	c.partEmitter(cp)
+}
+
+// AttachParts emits one or more opaque JSON message parts in order.
+func (c ToolCallContext) AttachParts(parts ...json.RawMessage) {
+	for _, p := range parts {
+		c.EmitPart(p)
+	}
 }
 
 // ExtensionTool defines one host-registered tool and its execution handler.
@@ -97,11 +141,24 @@ type ExtensionTool struct {
 	Spec          ToolSpec
 	EffectClass   EffectClass
 	NeedsApproval bool
+	// DirectTurn opts this tool into inline execution inside a foreground
+	// ConversationRunner turn (eliminating background task dispatch latency).
+	// Honored ONLY when (EffectClass == EffectRead || EffectClass == EffectIdempotentWrite)
+	// and !NeedsApproval.
+	DirectTurn bool
 	// Destructive marks tools blocked during tainted runs after untrusted external reads.
 	Destructive bool
 	// UntrustedOutput marks tools whose output taints the task run (e.g. web search/fetch).
 	UntrustedOutput bool
 	Handler         func(ctx context.Context, call ToolCallContext, args json.RawMessage) (json.RawMessage, error)
+}
+
+// DirectTurnEligible reports whether t is permitted to run inline inside a
+// foreground ConversationRunner turn.
+func (t ExtensionTool) DirectTurnEligible() bool {
+	return t.DirectTurn &&
+		!t.NeedsApproval &&
+		(t.EffectClass == EffectRead || t.EffectClass == EffectIdempotentWrite)
 }
 
 // Extension supplies host-specific tools to the runtime.
@@ -111,12 +168,13 @@ type Extension interface {
 }
 
 // Surface configures host identity, knowledge, formatting, models, quotas,
-// advisory context providers, durable turn observers, and extensions.
+// advisory context providers, durable turn observers, built-in skills, and extensions.
 type Surface struct {
 	Identity         string
 	SurfaceKnowledge string
 	Formatting       FormattingConfig
 	Capabilities     []string
+	BuiltinSkills    []Skill
 	ModelResolver    ModelResolver
 	QuotaGate        QuotaGate
 	ContextProviders []ContextProvider

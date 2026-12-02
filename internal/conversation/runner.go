@@ -1,6 +1,7 @@
 package conversation
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -13,8 +14,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/a-barwick/nori/internal/extensions"
 	"github.com/a-barwick/nori/internal/llmguard"
 	"github.com/a-barwick/nori/internal/memory"
+	"github.com/a-barwick/nori/internal/permissions"
 	"github.com/a-barwick/nori/internal/prompts"
 	"github.com/a-barwick/nori/internal/store"
 	"github.com/a-barwick/nori/pkg/nori"
@@ -49,6 +52,15 @@ func NewRunner(cfg Config) *Runner {
 	}
 	if cfg.ContextTimeout <= 0 {
 		cfg.ContextTimeout = DefaultContextTimeout
+	}
+	if cfg.MaxDirectToolRounds <= 0 {
+		cfg.MaxDirectToolRounds = defaultMaxDirectToolRounds
+	}
+	if cfg.Extensions == nil && len(cfg.Surface.Extensions) > 0 {
+		cfg.Extensions = extensions.NewRegistry(cfg.Surface.Extensions...)
+	}
+	if cfg.Permissions == nil && cfg.Store != nil {
+		cfg.Permissions = permissions.NewService(cfg.Store, cfg.Clock)
 	}
 	r := &Runner{
 		cfg:          cfg,
@@ -669,6 +681,14 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 				}
 				return 1
 			}
+			if a.TurnID != "" && a.TurnID == b.TurnID && a.Role != b.Role {
+				if a.Role == nori.RoleUser {
+					return -1
+				}
+				if b.Role == nori.RoleUser {
+					return 1
+				}
+			}
 			return cmp.Compare(a.ID, b.ID)
 		})
 		if len(recentHistory) > maxRecentHistoryMessages {
@@ -797,9 +817,31 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 	})
 
 	untrustedTurn := input.Kind == "task_notification" || input.Kind == "intro"
-	var outerTools []nori.ToolSpec
+	var (
+		outerTools   []nori.ToolSpec
+		directByName map[string]nori.ExtensionTool
+	)
 	if !untrustedTurn {
-		outerTools = prompts.ConversationTools()
+		var directTools []nori.ExtensionTool
+		if r.cfg.Extensions != nil {
+			resolvedExts, extErr := r.cfg.Extensions.ResolveTools(ctx, turnScope)
+			if extErr != nil {
+				return false, extErr
+			}
+			coreNames := coreConversationToolNames()
+			directByName = make(map[string]nori.ExtensionTool)
+			for _, et := range resolvedExts {
+				if !et.DirectTurnEligible() {
+					continue
+				}
+				if coreNames[et.Spec.Name] {
+					continue
+				}
+				directTools = append(directTools, et)
+				directByName[et.Spec.Name] = et
+			}
+		}
+		outerTools = prompts.ConversationToolsWithDirect(directTools)
 	}
 
 	modelReq := nori.ModelRequest{
@@ -842,34 +884,225 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		})
 	}
 
+	var (
+		collectedParts []json.RawMessage
+		allToolCalls   []nori.ModelToolCall
+		txToolCalls    []nori.ModelToolCall
+		replyText      string
+		tainted        bool
+	)
+	if input.Kind == "task_notification" && len(input.Parts) > 0 {
+		collectedParts = appendValidParts(collectedParts, input.Parts)
+	}
+
+	workingMessages := make([]nori.ChatMessage, len(promptMessages))
+	copy(workingMessages, promptMessages)
+
 	stopHeartbeat := r.startLeaseHeartbeat(ctx, turnScope, laneKey, leaseToken)
 	defer stopHeartbeat()
-	resp, modelErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, modelReq, r.cfg.Surface.QuotaGate, onDelta)
-	if modelErr == nil && !untrustedTurn && len(resp.ToolCalls) > 0 && strings.TrimSpace(resp.Text) == "" && !onlyReactToolCalls(resp.ToolCalls) {
-		ackMessages := make([]nori.ChatMessage, 0, len(promptMessages)+1+len(resp.ToolCalls))
-		ackMessages = append(ackMessages, promptMessages...)
-		ackMessages = append(ackMessages, nori.ChatMessage{
-			Role:      nori.RoleAssistant,
-			ToolCalls: resp.ToolCalls,
-		})
-		for _, tc := range resp.ToolCalls {
-			receipt, _ := json.Marshal(map[string]string{
-				"status": "accepted",
-				"action": tc.Name,
-			})
-			ackMessages = append(ackMessages, nori.ChatMessage{
-				Role:       nori.RoleTool,
-				Name:       tc.Name,
-				ToolCallID: tc.ID,
-				Content:    string(receipt),
-			})
+
+	var modelErr error
+	for round := 0; round < r.cfg.MaxDirectToolRounds; round++ {
+		step := round + 1
+		roundReq := modelReq
+		roundReq.Messages = workingMessages
+		roundReq.Tools = outerTools
+
+		var resp nori.ModelResponse
+		resp, modelErr = r.cfg.Guard.Execute(ctx, turnScope, resolved, roundReq, r.cfg.Surface.QuotaGate, onDelta)
+		if modelErr != nil {
+			break
 		}
-		ackReq := modelReq
-		ackReq.Messages = ackMessages
-		ackReq.Tools = nil
-		ackResp, ackErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, ackReq, r.cfg.Surface.QuotaGate, onDelta)
-		if ackErr == nil && strings.TrimSpace(ackResp.Text) != "" {
-			resp.Text = ackResp.Text
+
+		if untrustedTurn || len(resp.ToolCalls) == 0 {
+			replyText = resp.Text
+			break
+		}
+
+		// Deterministically normalize call IDs.
+		normalizedCalls := make([]nori.ModelToolCall, len(resp.ToolCalls))
+		hasDirectCall := false
+		for i, tc := range resp.ToolCalls {
+			if strings.TrimSpace(tc.ID) == "" {
+				tc.ID = fmt.Sprintf("call_%d_%d", step, i+1)
+			}
+			normalizedCalls[i] = tc
+			if _, isDirect := directByName[tc.Name]; isDirect {
+				hasDirectCall = true
+			}
+		}
+
+		if !hasDirectCall {
+			allToolCalls = append(allToolCalls, normalizedCalls...)
+			txToolCalls = append(txToolCalls, normalizedCalls...)
+			replyText = resp.Text
+			if strings.TrimSpace(replyText) == "" && !onlyReactToolCalls(normalizedCalls) {
+				ackMessages := make([]nori.ChatMessage, 0, len(workingMessages)+1+len(normalizedCalls))
+				ackMessages = append(ackMessages, workingMessages...)
+				ackMessages = append(ackMessages, nori.ChatMessage{
+					Role:      nori.RoleAssistant,
+					ToolCalls: normalizedCalls,
+				})
+				for _, tc := range normalizedCalls {
+					receipt, _ := json.Marshal(map[string]string{
+						"status": "accepted",
+						"action": tc.Name,
+					})
+					ackMessages = append(ackMessages, nori.ChatMessage{
+						Role:       nori.RoleTool,
+						Name:       tc.Name,
+						ToolCallID: tc.ID,
+						Content:    string(receipt),
+					})
+				}
+				ackReq := modelReq
+				ackReq.Messages = ackMessages
+				ackReq.Tools = nil
+				ackResp, ackErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, ackReq, r.cfg.Surface.QuotaGate, onDelta)
+				if ackErr == nil && strings.TrimSpace(ackResp.Text) != "" {
+					replyText = ackResp.Text
+				}
+			}
+			break
+		}
+
+		// Execute DirectTurn extension tools inline under verified lane lease.
+		if err := r.verifyAndRenewLaneLease(ctx, turnScope, laneKey, leaseToken); err != nil {
+			stopHeartbeat()
+			return false, err
+		}
+
+		allToolCalls = append(allToolCalls, normalizedCalls...)
+		workingMessages = append(workingMessages, nori.ChatMessage{
+			Role:      nori.RoleAssistant,
+			Content:   resp.Text,
+			ToolCalls: normalizedCalls,
+		})
+
+		for _, tc := range normalizedCalls {
+			extTool, isDirect := directByName[tc.Name]
+			if !isDirect {
+				txToolCalls = append(txToolCalls, tc)
+				receipt, _ := json.Marshal(map[string]string{
+					"status": "accepted",
+					"action": tc.Name,
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(receipt),
+				})
+				continue
+			}
+
+			// Defense-in-depth: never execute non-eligible tools inline.
+			if !extTool.DirectTurnEligible() {
+				errBody, _ := json.Marshal(map[string]any{
+					"error": "tool is not eligible for direct execution; use dispatch",
+					"tool":  tc.Name,
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(errBody),
+				})
+				continue
+			}
+
+			decision, permErr := r.evaluateDirectPermission(ctx, turnScope, extTool)
+			if permErr != nil {
+				stopHeartbeat()
+				return false, permErr
+			}
+			if decision == permissions.DecisionDeny {
+				errBody, _ := json.Marshal(map[string]any{
+					"error": "permission denied",
+					"tool":  tc.Name,
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(errBody),
+				})
+				continue
+			}
+			if decision == permissions.DecisionAsk {
+				errBody, _ := json.Marshal(map[string]any{
+					"error": "approval required; use dispatch for background execution",
+					"tool":  tc.Name,
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(errBody),
+				})
+				continue
+			}
+
+			callCtx := nori.ToolCallContext{
+				Scope:       turnScope,
+				TaskID:      turn.ID,
+				Step:        step,
+				CallID:      tc.ID,
+				EffectClass: extTool.EffectClass,
+				Tainted:     tainted,
+				Now:         r.now(),
+			}
+			rec, invErr := extensions.InvokeDurable(ctx, r.cfg.Store, callCtx, extTool, tc.Arguments, false)
+			if ctx.Err() != nil {
+				stopHeartbeat()
+				return false, ctx.Err()
+			}
+			if errors.Is(invErr, nori.ErrTaintedActionBlocked) {
+				errBody, _ := json.Marshal(map[string]any{
+					"error": invErr.Error(),
+					"code":  "tainted_action_blocked",
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(errBody),
+				})
+				continue
+			}
+			if invErr != nil {
+				errBody, _ := json.Marshal(map[string]any{
+					"error":        invErr.Error(),
+					"operation_id": rec.IdempotencyKey,
+				})
+				workingMessages = append(workingMessages, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					Name:       tc.Name,
+					ToolCallID: tc.ID,
+					Content:    string(errBody),
+				})
+				continue
+			}
+
+			if extTool.UntrustedOutput && rec.Status == nori.ToolCallSucceeded {
+				tainted = true
+			}
+			if rec.Status == nori.ToolCallSucceeded && len(rec.Parts) > 0 {
+				collectedParts = appendValidParts(collectedParts, rec.Parts)
+			}
+			workingMessages = append(workingMessages, formatDirectToolRecordMessage(tc.ID, tc.Name, rec))
+		}
+
+		if round+1 >= r.cfg.MaxDirectToolRounds {
+			finalReq := modelReq
+			finalReq.Messages = workingMessages
+			finalReq.Tools = nil
+			finalResp, finalErr := r.cfg.Guard.Execute(ctx, turnScope, resolved, finalReq, r.cfg.Surface.QuotaGate, onDelta)
+			if finalErr != nil {
+				modelErr = finalErr
+				break
+			}
+			replyText = finalResp.Text
 		}
 	}
 	stopHeartbeat()
@@ -883,22 +1116,29 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		return false, modelErr
 	}
 
-	toolCalls := resp.ToolCalls
+	toolCalls := allToolCalls
 	if untrustedTurn {
 		toolCalls = nil
+		txToolCalls = nil
 	}
 
 	// Step 5: Execute memory outer tools (remember, forget) after verifying lease.
-	if r.cfg.Memory != nil && len(toolCalls) > 0 {
+	if r.cfg.Memory != nil && len(txToolCalls) > 0 {
 		if err := r.verifyAndRenewLaneLease(ctx, turnScope, laneKey, leaseToken); err != nil {
 			return false, err
 		}
-		r.executeMemoryToolCalls(ctx, turnScope, convAudience, turn, toolCalls)
+		r.executeMemoryToolCalls(ctx, turnScope, convAudience, turn, txToolCalls)
 	}
 
-	// Step 6: Verify/renew lease and settle turn + task commands + assistant message
-	// + turn.completed event + nori_outbox row in ONE atomic RLS transaction.
-	replyText := strings.TrimSpace(resp.Text)
+	// Step 6: Extract host-formatted parts (if configured), verify/renew lease,
+	// and settle turn + task commands + assistant message + turn.completed event
+	// + nori_outbox row in ONE atomic RLS transaction.
+	replyText = strings.TrimSpace(replyText)
+	if r.cfg.Surface.Formatting.ExtractParts != nil {
+		cleaned, extracted := r.cfg.Surface.Formatting.ExtractParts(replyText)
+		replyText = strings.TrimSpace(cleaned)
+		collectedParts = appendValidParts(collectedParts, extracted)
+	}
 	cmdHandler := r.getTaskCommandHandler()
 
 	err = r.cfg.Store.WithTx(ctx, turnScope, func(tx store.Tx) error {
@@ -923,7 +1163,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			return nil
 		}
 
-		commands, err := r.executeTxToolCalls(ctx, tx, cmdHandler, turnScope, convAudience, curTurn, input, toolCalls, now)
+		commands, err := r.executeTxToolCalls(ctx, tx, cmdHandler, turnScope, convAudience, curTurn, input, txToolCalls, now)
 		if err != nil {
 			return err
 		}
@@ -936,6 +1176,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			ActorID:        turnScope.AgentID,
 			Role:           nori.RoleAssistant,
 			Text:           replyText,
+			Parts:          cloneParts(collectedParts),
 			Status:         nori.MessageCompleted,
 			CreatedAt:      now,
 		}
@@ -961,6 +1202,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		curTurn.Status = nori.TurnCompleted
 		curTurn.AssistantMessageID = assistantMsgID
 		curTurn.ReplyText = replyText
+		curTurn.Parts = cloneParts(collectedParts)
 		curTurn.ToolCalls = toolCalls
 		curTurn.Commands = commands
 		curTurn.SettledAt = &settledAt
@@ -983,14 +1225,18 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			return err
 		}
 
-		completedPayload, err := json.Marshal(map[string]any{
+		completedPayloadMap := map[string]any{
 			"turn_id":              curTurn.ID,
 			"conversation_id":      convID,
 			"actor_id":             curTurn.ActorID,
 			"assistant_message_id": assistantMsgID,
 			"reply_text":           replyText,
 			"commands":             commands,
-		})
+		}
+		if len(collectedParts) > 0 {
+			completedPayloadMap["parts"] = collectedParts
+		}
+		completedPayload, err := json.Marshal(completedPayloadMap)
 		if err != nil {
 			return fmt.Errorf("conversation: encode turn.completed payload: %w", err)
 		}
@@ -1007,13 +1253,17 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			return err
 		}
 
-		outboxPayload, err := json.Marshal(map[string]any{
+		outboxPayloadMap := map[string]any{
 			"turn_id":         curTurn.ID,
 			"conversation_id": convID,
 			"actor_id":        curTurn.ActorID,
 			"reply_text":      replyText,
 			"commands":        commands,
-		})
+		}
+		if len(collectedParts) > 0 {
+			outboxPayloadMap["parts"] = collectedParts
+		}
+		outboxPayload, err := json.Marshal(outboxPayloadMap)
 		if err != nil {
 			return fmt.Errorf("conversation: encode outbox payload: %w", err)
 		}
@@ -1869,4 +2119,268 @@ func onlyReactToolCalls(calls []nori.ModelToolCall) bool {
 		}
 	}
 	return true
+}
+
+// PostAssistantMessage atomically ensures the target conversation exists,
+// appends an assistant Message (with optional opaque Parts and host
+// FormattingConfig.ExtractParts extraction), and emits a message.created SSE
+// event inside one RLS-scoped transaction.
+func (r *Runner) PostAssistantMessage(
+	ctx context.Context,
+	scope nori.Scope,
+	audience nori.Audience,
+	text string,
+	parts []json.RawMessage,
+) (nori.Message, error) {
+	if err := scope.Validate(); err != nil {
+		return nori.Message{}, err
+	}
+	convID := strings.TrimSpace(scope.ConversationID)
+	if !nori.ValidID(convID) {
+		return nori.Message{}, fmt.Errorf("%w: conversation_id %q", nori.ErrInvalidID, scope.ConversationID)
+	}
+	if audience == "" {
+		audience = scope.EffectiveAudience()
+	}
+	if !audience.Valid() {
+		return nori.Message{}, fmt.Errorf("%w: audience %q", nori.ErrInvalidID, audience)
+	}
+
+	var mergedParts []json.RawMessage
+	for _, p := range parts {
+		trimmed := bytes.TrimSpace(p)
+		if len(trimmed) == 0 {
+			continue
+		}
+		if !json.Valid(trimmed) {
+			return nori.Message{}, fmt.Errorf("%w: invalid json part", nori.ErrInvalidID)
+		}
+		mergedParts = appendValidParts(mergedParts, []json.RawMessage{trimmed})
+	}
+
+	replyText := strings.TrimSpace(text)
+	if r.cfg.Surface.Formatting.ExtractParts != nil {
+		cleaned, extracted := r.cfg.Surface.Formatting.ExtractParts(replyText)
+		replyText = strings.TrimSpace(cleaned)
+		mergedParts = appendValidParts(mergedParts, extracted)
+	}
+	if replyText == "" && len(mergedParts) == 0 {
+		return nori.Message{}, fmt.Errorf("%w: assistant message text or parts required", nori.ErrInvalidID)
+	}
+
+	txScope := scope
+	txScope.ConversationID = convID
+	txScope.Audience = audience
+
+	now := r.now()
+	var msg nori.Message
+
+	err := r.cfg.Store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		conv, err := r.ensureConversationTx(ctx, tx, txScope, audience, now)
+		if err != nil {
+			return err
+		}
+		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && conv.OwnerActorID != "" && scope.ActorID != conv.OwnerActorID {
+			return nori.ErrUnauthorized
+		}
+		if conv.Status == nori.ConversationArchived {
+			return nori.ErrConflict
+		}
+
+		msg = nori.Message{
+			ID:             r.newID("msg"),
+			ConversationID: convID,
+			ActorID:        txScope.AgentID,
+			Role:           nori.RoleAssistant,
+			Text:           replyText,
+			Parts:          cloneParts(mergedParts),
+			Status:         nori.MessageCompleted,
+			CreatedAt:      now,
+		}
+		payload, err := json.Marshal(msg)
+		if err != nil {
+			return fmt.Errorf("conversation: encode assistant message: %w", err)
+		}
+		if _, err := tx.PutRecord(ctx, store.Record{
+			NamespaceID:   txScope.NamespaceID,
+			AgentID:       txScope.AgentID,
+			Kind:          store.KindMessage,
+			Key:           convRecordKey(convID, msg.ID),
+			Visibility:    nori.VisibilityAgentShared,
+			SourceActorID: txScope.ActorID,
+			Payload:       payload,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+		}, store.PutRecordOpts{CreateOnly: true}); err != nil {
+			return err
+		}
+
+		evMap := map[string]any{
+			"message_id":      msg.ID,
+			"conversation_id": convID,
+			"actor_id":        msg.ActorID,
+			"role":            msg.Role,
+			"text":            msg.Text,
+		}
+		if len(msg.Parts) > 0 {
+			evMap["parts"] = msg.Parts
+		}
+		evPayload, err := json.Marshal(evMap)
+		if err != nil {
+			return fmt.Errorf("conversation: encode message.created payload: %w", err)
+		}
+		_, err = tx.AppendEvent(ctx, nori.Event{
+			ID:             r.newID("evt"),
+			NamespaceID:    txScope.NamespaceID,
+			AgentID:        txScope.AgentID,
+			ConversationID: convID,
+			Kind:           "message.created",
+			Payload:        evPayload,
+			CreatedAt:      now,
+		})
+		return err
+	})
+	if err != nil {
+		return nori.Message{}, err
+	}
+	msg.Parts = cloneParts(msg.Parts)
+	return msg, nil
+}
+
+// ListMessages returns persisted messages for conversationID in chronological
+// order, optionally returning only the last limit messages when limit > 0.
+func (r *Runner) ListMessages(ctx context.Context, scope nori.Scope, conversationID string, limit int) ([]nori.Message, error) {
+	if err := scope.Validate(); err != nil {
+		return nil, err
+	}
+	convID := strings.TrimSpace(conversationID)
+	if convID == "" {
+		convID = strings.TrimSpace(scope.ConversationID)
+	}
+	if !nori.ValidID(convID) {
+		return nil, fmt.Errorf("%w: conversation_id %q", nori.ErrInvalidID, convID)
+	}
+
+	var out []nori.Message
+	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		convRec, err := tx.GetRecord(ctx, store.KindConversation, convID)
+		if err == nil {
+			var conv nori.Conversation
+			if uErr := json.Unmarshal(convRec.Payload, &conv); uErr != nil {
+				return fmt.Errorf("conversation: decode conversation %q: %w", convID, uErr)
+			}
+			if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && conv.OwnerActorID != "" && scope.ActorID != conv.OwnerActorID {
+				return nori.ErrUnauthorized
+			}
+		} else if !errors.Is(err, nori.ErrNotFound) {
+			return err
+		}
+
+		recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+			Kind:      store.KindMessage,
+			KeyPrefix: convID + "/",
+		})
+		if err != nil {
+			return err
+		}
+		out = make([]nori.Message, 0, len(recs))
+		for _, rec := range recs {
+			var m nori.Message
+			if uErr := json.Unmarshal(rec.Payload, &m); uErr != nil {
+				return fmt.Errorf("conversation: decode message %q: %w", rec.Key, uErr)
+			}
+			out = append(out, m)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(out, func(a, b nori.Message) int {
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			if a.CreatedAt.Before(b.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		if a.TurnID != "" && a.TurnID == b.TurnID && a.Role != b.Role {
+			if a.Role == nori.RoleUser {
+				return -1
+			}
+			if b.Role == nori.RoleUser {
+				return 1
+			}
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	if limit > 0 && len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func coreConversationToolNames() map[string]bool {
+	core := prompts.ConversationTools()
+	names := make(map[string]bool, len(core))
+	for _, t := range core {
+		names[t.Name] = true
+	}
+	return names
+}
+
+func (r *Runner) evaluateDirectPermission(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (permissions.Decision, error) {
+	if r.cfg.Permissions != nil {
+		return r.cfg.Permissions.Evaluate(ctx, scope, tool)
+	}
+	if tool.NeedsApproval {
+		return permissions.DecisionAsk, nil
+	}
+	return permissions.DecisionAllow, nil
+}
+
+func formatDirectToolRecordMessage(callID, toolName string, rec nori.ToolCallRecord) nori.ChatMessage {
+	payload := map[string]any{
+		"operation_id": rec.IdempotencyKey,
+		"status":       rec.Status,
+	}
+	if len(rec.Result) > 0 {
+		payload["result"] = rec.Result
+	}
+	if rec.Error != "" {
+		payload["error"] = rec.Error
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		raw = []byte(`{}`)
+	}
+	return nori.ChatMessage{
+		Role:       nori.RoleTool,
+		ToolCallID: callID,
+		Name:       toolName,
+		Content:    string(raw),
+	}
+}
+
+func cloneParts(in []json.RawMessage) []json.RawMessage {
+	return appendValidParts(nil, in)
+}
+
+func appendValidParts(dst []json.RawMessage, parts []json.RawMessage) []json.RawMessage {
+	for _, p := range parts {
+		trimmed := bytes.TrimSpace(p)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			continue
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err == nil {
+			cp := make(json.RawMessage, buf.Len())
+			copy(cp, buf.Bytes())
+			dst = append(dst, cp)
+			continue
+		}
+		cp := make(json.RawMessage, len(trimmed))
+		copy(cp, trimmed)
+		dst = append(dst, cp)
+	}
+	return dst
 }

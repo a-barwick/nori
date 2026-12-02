@@ -118,7 +118,7 @@ func NewDeterministicExecutor(cfg ExecutorConfig) *DeterministicExecutor {
 	idGen := func() string { return rng.ID("id") }
 
 	permSvc := permissions.NewService(faultSt, clock.Now)
-	skillSvc := skills.NewService(faultSt, clock.Now)
+	skillSvc := skills.NewService(faultSt, clock.Now, surface.BuiltinSkills...)
 	extReg := extensions.NewRegistry(surface.Extensions...)
 	memSvc := memory.NewService(faultSt, guard, clock.Now, func() string { return rng.ID("mem") })
 
@@ -127,6 +127,8 @@ func NewDeterministicExecutor(cfg ExecutorConfig) *DeterministicExecutor {
 		Guard:          guard,
 		Memory:         memSvc,
 		Skills:         skillSvc,
+		Permissions:    permSvc,
+		Extensions:     extReg,
 		Surface:        surface,
 		Clock:          clock.Now,
 		IDGen:          func() string { return rng.ID("conv") },

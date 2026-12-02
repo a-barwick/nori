@@ -59,6 +59,37 @@ func ConversationTools() []nori.ToolSpec {
 	return tools
 }
 
+// ConversationToolsWithDirect merges core outer conversation tools with
+// DirectTurn-eligible extension tools, skipping duplicates or core name
+// collisions, and sorts deterministically by Name to preserve prompt caching.
+func ConversationToolsWithDirect(directTools []nori.ExtensionTool) []nori.ToolSpec {
+	base := ConversationTools()
+	if len(directTools) == 0 {
+		return base
+	}
+	seen := make(map[string]bool, len(base)+len(directTools))
+	tools := make([]nori.ToolSpec, 0, len(base)+len(directTools))
+	for _, t := range base {
+		seen[t.Name] = true
+		tools = append(tools, t)
+	}
+	for _, et := range directTools {
+		if !et.DirectTurnEligible() {
+			continue
+		}
+		name := et.Spec.Name
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		tools = append(tools, et.Spec)
+	}
+	sort.Slice(tools, func(i, j int) bool {
+		return tools[i].Name < tools[j].Name
+	})
+	return tools
+}
+
 // TaskCoreTools returns the built-in TaskRunner tool specifications
 // deterministically sorted by Name to preserve prompt caching.
 func TaskCoreTools() []nori.ToolSpec {

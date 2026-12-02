@@ -1,6 +1,7 @@
 package task
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -884,7 +885,14 @@ func (r *Runner) persistRunningStep(
 		}
 		tr.Revision = saved.Revision
 
-		if err := putTaskStateTx(ctx, tx, *tr, st, stateRev, now); err != nil {
+		latestState, latestStateRev, err := getTaskStateTx(ctx, tx, tr.ID)
+		if err != nil {
+			return err
+		}
+		if len(latestState.ChildParts) > len(st.ChildParts) {
+			st.ChildParts = cloneParts(latestState.ChildParts)
+		}
+		if err := putTaskStateTx(ctx, tx, *tr, st, latestStateRev, now); err != nil {
 			return err
 		}
 		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.step", map[string]any{
@@ -935,7 +943,14 @@ func (r *Runner) persistNeedsInput(
 		}
 		tr.Revision = saved.Revision
 
-		if err := putTaskStateTx(ctx, tx, *tr, st, stateRev, now); err != nil {
+		latestState, latestStateRev, err := getTaskStateTx(ctx, tx, tr.ID)
+		if err != nil {
+			return err
+		}
+		if len(latestState.ChildParts) > len(st.ChildParts) {
+			st.ChildParts = cloneParts(latestState.ChildParts)
+		}
+		if err := putTaskStateTx(ctx, tx, *tr, st, latestStateRev, now); err != nil {
 			return err
 		}
 		payload := map[string]any{
@@ -968,7 +983,7 @@ func (r *Runner) settleCompleted(
 	tr *nori.TaskRun,
 	_ int64,
 	st taskState,
-	stateRev int64,
+	_ int64,
 	laneKey string,
 	leaseToken string,
 	outcome nori.TaskOutcome,
@@ -976,11 +991,17 @@ func (r *Runner) settleCompleted(
 	now := r.now()
 	tr.Status = nori.TaskCompleted
 	tr.CurrentQuestion = nil
-	tr.Outcome = &outcome
 	completedAt := now
 	tr.CompletedAt = &completedAt
 	tr.UpdatedAt = now
 	st.PausedTool = nil
+
+	var extractedParts []json.RawMessage
+	if r.cfg.Surface.Formatting.ExtractParts != nil {
+		cleaned, extracted := r.cfg.Surface.Formatting.ExtractParts(outcome.Answer)
+		outcome.Answer = strings.TrimSpace(cleaned)
+		extractedParts = appendValidParts(nil, extracted)
+	}
 
 	return r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
 		if _, err := tx.VerifyLease(ctx, laneKey, leaseToken, now); err != nil {
@@ -996,25 +1017,49 @@ func (r *Runner) settleCompleted(
 		mergeConcurrentTaskMutations(tr, latest)
 		unresolvedHolds := collectAndResolveHolds(tr)
 
+		latestState, latestStateRev, err := getTaskStateTx(ctx, tx, tr.ID)
+		if err != nil {
+			return err
+		}
+		if len(latestState.ChildParts) > len(st.ChildParts) {
+			st.ChildParts = cloneParts(latestState.ChildParts)
+		}
+
+		toolParts, err := collectTaskToolPartsTx(ctx, tx, tr.ID)
+		if err != nil {
+			return err
+		}
+		var mergedParts []json.RawMessage
+		mergedParts = appendValidParts(mergedParts, toolParts)
+		mergedParts = appendValidParts(mergedParts, st.ChildParts)
+		mergedParts = appendValidParts(mergedParts, outcome.Parts)
+		mergedParts = appendValidParts(mergedParts, extractedParts)
+		outcome.Parts = mergedParts
+		tr.Outcome = &outcome
+
 		saved, err := putTaskTx(ctx, tx, *tr, store.PutRecordOpts{ExpectedRevision: latestRev})
 		if err != nil {
 			return err
 		}
 		tr.Revision = saved.Revision
 
-		if err := putTaskStateTx(ctx, tx, *tr, st, stateRev, now); err != nil {
+		if err := putTaskStateTx(ctx, tx, *tr, st, latestStateRev, now); err != nil {
 			return err
 		}
-		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.completed", map[string]any{
+		completedEv := map[string]any{
 			"task_id":    tr.ID,
 			"step":       tr.Step,
 			"status":     tr.Status,
 			"answer":     outcome.Answer,
 			"incomplete": outcome.Incomplete,
-		}, now); err != nil {
+		}
+		if len(outcome.Parts) > 0 {
+			completedEv["parts"] = outcome.Parts
+		}
+		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.completed", completedEv, now); err != nil {
 			return err
 		}
-		if err := r.notifyParentOrOriginTx(ctx, tx, taskScope, *tr, outcome.Answer, unresolvedHolds, now); err != nil {
+		if err := r.notifyParentOrOriginTx(ctx, tx, taskScope, *tr, outcome.Answer, outcome.Parts, unresolvedHolds, now); err != nil {
 			return err
 		}
 		return tx.ClearWake(ctx, laneKey)
@@ -1074,7 +1119,7 @@ func (r *Runner) settleCancelled(
 			return err
 		}
 		summary := fmt.Sprintf("Task %s was cancelled.", tr.ID)
-		if err := r.notifyParentOrOriginTx(ctx, tx, taskScope, *tr, summary, unresolvedHolds, now); err != nil {
+		if err := r.notifyParentOrOriginTx(ctx, tx, taskScope, *tr, summary, nil, unresolvedHolds, now); err != nil {
 			return err
 		}
 		return tx.ClearWake(ctx, laneKey)
@@ -1124,6 +1169,7 @@ func (r *Runner) notifyParentOrOriginTx(
 	taskScope nori.Scope,
 	tr nori.TaskRun,
 	summary string,
+	parts []json.RawMessage,
 	unresolvedHolds []nori.TaskHold,
 	now time.Time,
 ) error {
@@ -1137,6 +1183,16 @@ func (r *Runner) notifyParentOrOriginTx(
 		}
 		if parent.Status.IsTerminal() {
 			return nil
+		}
+		if len(parts) > 0 {
+			parentState, parentStateRev, err := getTaskStateTx(ctx, tx, parent.ID)
+			if err != nil {
+				return err
+			}
+			parentState.ChildParts = appendValidParts(parentState.ChildParts, parts)
+			if err := putTaskStateTx(ctx, tx, parent, parentState, parentStateRev, now); err != nil {
+				return err
+			}
 		}
 		if tr.Tainted && !parent.Tainted {
 			parent.Tainted = true
@@ -1194,6 +1250,7 @@ func (r *Runner) notifyParentOrOriginTx(
 		ActorName:      tr.Origin.ActorName,
 		Kind:           "task_notification",
 		Text:           text,
+		Parts:          cloneParts(parts),
 		Priority:       "normal",
 		CreatedAt:      now,
 	}
@@ -1537,4 +1594,65 @@ func marshalJSON(v any) string {
 		return `{}`
 	}
 	return string(raw)
+}
+
+func collectTaskToolPartsTx(ctx context.Context, tx store.Tx, taskID string) ([]json.RawMessage, error) {
+	recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindToolCall})
+	if err != nil {
+		return nil, err
+	}
+	var calls []nori.ToolCallRecord
+	for _, rec := range recs {
+		var tc nori.ToolCallRecord
+		if uErr := json.Unmarshal(rec.Payload, &tc); uErr != nil {
+			continue
+		}
+		if tc.TaskID == taskID && tc.Status == nori.ToolCallSucceeded && len(tc.Parts) > 0 {
+			calls = append(calls, tc)
+		}
+	}
+	if len(calls) == 0 {
+		return nil, nil
+	}
+	sort.Slice(calls, func(i, j int) bool {
+		if calls[i].Step != calls[j].Step {
+			return calls[i].Step < calls[j].Step
+		}
+		if !calls[i].CreatedAt.Equal(calls[j].CreatedAt) {
+			return calls[i].CreatedAt.Before(calls[j].CreatedAt)
+		}
+		if calls[i].CallID != calls[j].CallID {
+			return calls[i].CallID < calls[j].CallID
+		}
+		return calls[i].IdempotencyKey < calls[j].IdempotencyKey
+	})
+	var out []json.RawMessage
+	for _, tc := range calls {
+		out = appendValidParts(out, tc.Parts)
+	}
+	return out, nil
+}
+
+func cloneParts(in []json.RawMessage) []json.RawMessage {
+	return appendValidParts(nil, in)
+}
+
+func appendValidParts(dst []json.RawMessage, parts []json.RawMessage) []json.RawMessage {
+	for _, p := range parts {
+		trimmed := bytes.TrimSpace(p)
+		if len(trimmed) == 0 || !json.Valid(trimmed) {
+			continue
+		}
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, trimmed); err == nil {
+			cp := make(json.RawMessage, buf.Len())
+			copy(cp, buf.Bytes())
+			dst = append(dst, cp)
+			continue
+		}
+		cp := make(json.RawMessage, len(trimmed))
+		copy(cp, trimmed)
+		dst = append(dst, cp)
+	}
+	return dst
 }

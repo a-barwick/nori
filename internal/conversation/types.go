@@ -7,8 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/a-barwick/nori/internal/extensions"
 	"github.com/a-barwick/nori/internal/llmguard"
 	"github.com/a-barwick/nori/internal/memory"
+	"github.com/a-barwick/nori/internal/permissions"
 	"github.com/a-barwick/nori/internal/skills"
 	"github.com/a-barwick/nori/internal/store"
 	"github.com/a-barwick/nori/pkg/nori"
@@ -17,7 +19,10 @@ import (
 // DefaultContextTimeout is the default fail-open deadline for Surface.ContextProviders.
 const DefaultContextTimeout = 500 * time.Millisecond
 
-const defaultLeaseTTL = 30 * time.Second
+const (
+	defaultLeaseTTL            = 30 * time.Second
+	defaultMaxDirectToolRounds = 6
+)
 
 // DispatchArgs carries arguments for dispatching a new background task or subtask.
 type DispatchArgs struct {
@@ -40,16 +45,19 @@ type TaskCommandHandler interface {
 
 // Config configures a conversation Runner.
 type Config struct {
-	Store          store.Store
-	Guard          *llmguard.Guard
-	Memory         *memory.Service
-	Skills         *skills.Service
-	Surface        nori.Surface
-	Clock          func() time.Time
-	IDGen          func() string
-	LeaseTTL       time.Duration
-	ContextTimeout time.Duration
-	TaskCommands   TaskCommandHandler
+	Store               store.Store
+	Guard               *llmguard.Guard
+	Memory              *memory.Service
+	Skills              *skills.Service
+	Permissions         *permissions.Service
+	Extensions          *extensions.Registry
+	Surface             nori.Surface
+	Clock               func() time.Time
+	IDGen               func() string
+	LeaseTTL            time.Duration
+	ContextTimeout      time.Duration
+	MaxDirectToolRounds int
+	TaskCommands        TaskCommandHandler
 }
 
 // defaultTaskCommandHandler provides a built-in fallback TaskCommandHandler
