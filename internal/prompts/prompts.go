@@ -128,7 +128,7 @@ func BuildConversationMessages(in ConversationPromptInput) []nori.ChatMessage {
 		switch in.CurrentInput.Kind {
 		case "intro":
 			msgs = append(msgs, nori.ChatMessage{
-				Role:    nori.RoleSystem,
+				Role:    nori.RoleUser,
 				Content: formatIntroInput(in.CurrentInput),
 			})
 		case "reaction":
@@ -682,6 +682,25 @@ func formatIntroInput(in nori.Input) string {
 	return "[system: first-visit introduction — internal instruction, not typed by the user]\n" + instruction
 }
 
+func sanitizeReactionEmoji(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c < 0x20 || c == 0x7f {
+			continue
+		}
+		if b.Len() >= 32 {
+			break
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
 func formatReactionInput(in nori.Input, audience nori.Audience) string {
 	var meta struct {
 		ReactionMessageID string `json:"reaction_message_id"`
@@ -692,7 +711,7 @@ func formatReactionInput(in nori.Input, audience nori.Audience) string {
 		_ = json.Unmarshal(in.Metadata, &meta)
 	}
 	msgID := strings.TrimSpace(meta.ReactionMessageID)
-	emoji := strings.TrimSpace(meta.Emoji)
+	emoji := sanitizeReactionEmoji(meta.Emoji)
 	excerpt := strings.TrimSpace(meta.Excerpt)
 
 	var prefix string
@@ -705,12 +724,12 @@ func formatReactionInput(in nori.Input, audience nori.Audience) string {
 	if emoji != "" && msgID != "" {
 		if excerpt != "" {
 			return fmt.Sprintf(
-				"%s[User reacted %s to your message %s: %q] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+				"%s[User reacted %q to your message %s: %q] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
 				prefix, emoji, msgID, excerpt,
 			)
 		}
 		return fmt.Sprintf(
-			"%s[User reacted %s to your message %s] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+			"%s[User reacted %q to your message %s] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
 			prefix, emoji, msgID,
 		)
 	}
@@ -719,8 +738,11 @@ func formatReactionInput(in nori.Input, audience nori.Audience) string {
 	if fallback == "" {
 		fallback = "emoji reaction"
 	}
+	if len(fallback) > 160 {
+		fallback = fallback[:160]
+	}
 	return fmt.Sprintf(
-		"%s[User reacted: %s] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+		"%s[User reacted: %q] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
 		prefix, fallback,
 	)
 }

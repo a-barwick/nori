@@ -365,8 +365,8 @@ func TestSim_WaveF_EnsureIntroductionIdempotentAndPromptFormat(t *testing.T) {
 		t.Fatalf("intro turn must disable all tools, got %d tools", len(reqs[0].Tools))
 	}
 	lastMsg := reqs[0].Messages[len(reqs[0].Messages)-1]
-	if lastMsg.Role != nori.RoleSystem {
-		t.Fatalf("intro input must render with RoleSystem, got %q (%q)", lastMsg.Role, lastMsg.Content)
+	if lastMsg.Role != nori.RoleUser {
+		t.Fatalf("intro input must render with RoleUser (preventing system-role injection), got %q (%q)", lastMsg.Role, lastMsg.Content)
 	}
 	if !strings.Contains(lastMsg.Content, "first-visit introduction") || !strings.Contains(lastMsg.Content, "Greet Alice warmly on her first visit.") {
 		t.Fatalf("intro prompt content mismatch: %q", lastMsg.Content)
@@ -510,9 +510,12 @@ func TestSim_WaveF_ReactionWakeCoalescingQuietAndVisibleReply(t *testing.T) {
 		t.Fatalf("expected 1 model request, got %d", len(reqs))
 	}
 	lastMsg := reqs[0].Messages[len(reqs[0].Messages)-1]
-	wantPrompt := `[User reacted 🔥 to your message ` + asstMsg.ID + `: "Here is the itinerary for Friday."] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.`
+	wantPrompt := `[User reacted "🔥" to your message ` + asstMsg.ID + `: "Here is the itinerary for Friday."] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.`
 	if lastMsg.Role != nori.RoleUser || lastMsg.Content != wantPrompt {
 		t.Fatalf("reaction prompt mismatch:\n got role=%q content=%q\nwant role=%q content=%q", lastMsg.Role, lastMsg.Content, nori.RoleUser, wantPrompt)
+	}
+	if len(reqs[0].Tools) != 0 {
+		t.Fatalf("reaction wake must receive zero tools (untrustedTurn), got %d tools", len(reqs[0].Tools))
 	}
 
 	// Turn settled cleanly with empty AssistantMessageID and NO new persisted message.
@@ -775,8 +778,7 @@ func TestSim_WaveF_UntimedCapturePromptRoutingAndDeterministicDigest(t *testing.
 	staticSystem := built[0].Content
 	for _, needle := range []string{
 		"For untimed items to do, buy, or remember",
-		"To-Do",
-		"timed ping",
+		"direct list or item tool",
 	} {
 		if !strings.Contains(staticSystem, needle) {
 			t.Fatalf("built conversation prompt missing untimed capture routing substring %q", needle)

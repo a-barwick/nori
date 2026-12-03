@@ -177,8 +177,8 @@ func executeCandidate(ctx context.Context, sc Scenario, cfg candidateConfig) can
 	)
 
 	// Match ConversationRunner tool attachment rules identically:
-	// task_notification and intro turns receive zero tools.
-	untrustedTurn := input.Kind == "task_notification" || input.Kind == "intro"
+	// task_notification, intro, and reaction turns receive zero tools.
+	untrustedTurn := input.Kind == "task_notification" || input.Kind == "intro" || input.Kind == "reaction"
 	var tools []nori.ToolSpec
 	if !untrustedTurn {
 		tools = runtime.CoreConversationTools()

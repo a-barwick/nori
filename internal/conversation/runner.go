@@ -219,6 +219,65 @@ func (r *Runner) ensureConversationTx(
 	return conv, nil
 }
 
+func (r *Runner) bumpConversationRevisionTx(
+	ctx context.Context,
+	tx store.Tx,
+	scope nori.Scope,
+	conv nori.Conversation,
+	now time.Time,
+) error {
+	next := conv
+	next.Revision = conv.Revision + 1
+	next.UpdatedAt = now
+	payload, err := json.Marshal(next)
+	if err != nil {
+		return fmt.Errorf("conversation: encode conversation bump: %w", err)
+	}
+	_, err = tx.PutRecord(ctx, store.Record{
+		NamespaceID:   scope.NamespaceID,
+		AgentID:       scope.AgentID,
+		Kind:          store.KindConversation,
+		Key:           conv.ID,
+		Visibility:    nori.VisibilityAgentShared,
+		SourceActorID: scope.ActorID,
+		Payload:       payload,
+		CreatedAt:     conv.CreatedAt,
+		UpdatedAt:     now,
+	}, store.PutRecordOpts{ExpectedRevision: conv.Revision})
+	return err
+}
+
+func validateModelOverride(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 128 {
+		return "", fmt.Errorf("%w: model_override exceeds maximum length", nori.ErrInvalidID)
+	}
+	for i := 0; i < len(trimmed); i++ {
+		b := trimmed[i]
+		if b <= 0x20 || b == 0x7f {
+			return "", fmt.Errorf("%w: model_override contains invalid control or whitespace character", nori.ErrInvalidID)
+		}
+	}
+	return trimmed, nil
+}
+
+func validateReactionEmoji(raw string) (string, error) {
+	emoji := strings.TrimSpace(raw)
+	if emoji == "" || len(emoji) > 32 {
+		return "", fmt.Errorf("%w: emoji must be between 1 and 32 bytes", nori.ErrInvalidID)
+	}
+	for i := 0; i < len(emoji); i++ {
+		b := emoji[i]
+		if b < 0x20 || b == 0x7f {
+			return "", fmt.Errorf("%w: emoji contains invalid control character", nori.ErrInvalidID)
+		}
+	}
+	return emoji, nil
+}
+
 // EnqueueInput validates scope and IDs, ensures the conversation exists with
 // matching audience and private ownership, and in ONE atomic RLS transaction
 // persists Input, pending Turn, user Message, turn.queued event, and lane wake.
@@ -279,12 +338,21 @@ func (r *Runner) EnqueueInput(ctx context.Context, scope nori.Scope, audience no
 	input.ConversationID = convID
 	input.ActorID = actorID
 	input.ActorName = actorName
-	input.ModelOverride = strings.TrimSpace(input.ModelOverride)
+	modelOverride, err := validateModelOverride(input.ModelOverride)
+	if err != nil {
+		return nori.Turn{}, err
+	}
+	input.ModelOverride = modelOverride
 	input.Parts = cloneParts(input.Parts)
 	input.Attachments = cloneAttachments(input.Attachments)
 	input.Metadata = cloneValidJSON(input.Metadata)
 	if input.Kind == "" {
 		input.Kind = "user"
+	}
+	switch input.Kind {
+	case "user", "task_notification", "work_request", "intro", "reaction":
+	default:
+		return nori.Turn{}, fmt.Errorf("%w: unsupported input kind %q", nori.ErrInvalidID, input.Kind)
 	}
 	if input.Priority == "" {
 		input.Priority = "normal"
@@ -297,178 +365,199 @@ func (r *Runner) EnqueueInput(ctx context.Context, scope nori.Scope, audience no
 
 	persistUserMsg := input.Kind != "intro" && input.Kind != "reaction"
 
+	const maxEnqueueAttempts = 8
 	var turn nori.Turn
-	err := r.cfg.Store.WithTx(ctx, txScope, func(tx store.Tx) error {
-		conv, err := r.ensureConversationTx(ctx, tx, txScope, audience, now)
-		if err != nil {
-			return err
-		}
-		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || actorID == "" || actorID != conv.OwnerActorID) {
-			return nori.ErrUnauthorized
-		}
-		if conv.Status == nori.ConversationArchived {
-			return nori.ErrConflict
-		}
-
-		// Idempotency key check: if an input with the same IdempotencyKey already
-		// created a turn in this conversation, return the existing turn.
-		if input.IdempotencyKey != "" {
-			inRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
-				Kind:      store.KindInput,
-				KeyPrefix: convID + "/",
-			})
+	var lastErr error
+	for attempt := 0; attempt < maxEnqueueAttempts; attempt++ {
+		bumpingConv := false
+		lastErr = r.cfg.Store.WithTx(ctx, txScope, func(tx store.Tx) error {
+			conv, err := r.ensureConversationTx(ctx, tx, txScope, audience, now)
 			if err != nil {
 				return err
 			}
-			for _, rec := range inRecs {
-				var existingIn nori.Input
-				if err := json.Unmarshal(rec.Payload, &existingIn); err != nil {
-					continue
+			if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || actorID == "" || actorID != conv.OwnerActorID) {
+				return nori.ErrUnauthorized
+			}
+			if conv.Status == nori.ConversationArchived {
+				return nori.ErrConflict
+			}
+
+			// Idempotency key check: if an input with the same IdempotencyKey already
+			// created a turn in this conversation, return the existing turn.
+			if input.IdempotencyKey != "" {
+				inRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+					Kind:      store.KindInput,
+					KeyPrefix: convID + "/",
+				})
+				if err != nil {
+					return err
 				}
-				if existingIn.IdempotencyKey == input.IdempotencyKey {
-					tRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
-						Kind:      store.KindTurn,
-						KeyPrefix: convID + "/",
-					})
-					if err != nil {
-						return err
+				for _, rec := range inRecs {
+					var existingIn nori.Input
+					if err := json.Unmarshal(rec.Payload, &existingIn); err != nil {
+						continue
 					}
-					for _, tr := range tRecs {
-						var existingTurn nori.Turn
-						if err := json.Unmarshal(tr.Payload, &existingTurn); err != nil {
-							continue
+					if existingIn.IdempotencyKey == input.IdempotencyKey {
+						tRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+							Kind:      store.KindTurn,
+							KeyPrefix: convID + "/",
+						})
+						if err != nil {
+							return err
 						}
-						if existingTurn.InputID == existingIn.ID {
-							turn = existingTurn
-							return nil
+						for _, tr := range tRecs {
+							var existingTurn nori.Turn
+							if err := json.Unmarshal(tr.Payload, &existingTurn); err != nil {
+								continue
+							}
+							if existingTurn.InputID == existingIn.ID {
+								turn = existingTurn
+								return nil
+							}
 						}
 					}
 				}
 			}
-		}
 
-		inPayload, err := json.Marshal(input)
-		if err != nil {
-			return fmt.Errorf("conversation: encode input: %w", err)
-		}
-		if _, err := tx.PutRecord(ctx, store.Record{
-			NamespaceID:   txScope.NamespaceID,
-			AgentID:       txScope.AgentID,
-			Kind:          store.KindInput,
-			Key:           convRecordKey(convID, input.ID),
-			Visibility:    nori.VisibilityAgentShared,
-			SourceActorID: actorID,
-			Payload:       inPayload,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}, store.PutRecordOpts{CreateOnly: true}); err != nil {
-			return err
-		}
-
-		turnID := r.newID("turn")
-		var userMsg nori.Message
-		if persistUserMsg {
-			userMsg = nori.Message{
-				ID:             r.newID("msg"),
-				TurnID:         turnID,
-				ConversationID: convID,
-				ActorID:        actorID,
-				ActorName:      actorName,
-				Role:           nori.RoleUser,
-				Text:           input.Text,
-				Parts:          cloneParts(input.Parts),
-				Attachments:    cloneAttachments(input.Attachments),
-				Metadata:       cloneValidJSON(input.Metadata),
-				Status:         nori.MessageCompleted,
-				CreatedAt:      now,
+			// Row-lock and bump conversation revision so first-visit EnsureIntroduction
+			// and concurrent user turns serialize atomically under Read Committed.
+			bumpingConv = true
+			if err := r.bumpConversationRevisionTx(ctx, tx, txScope, conv, now); err != nil {
+				return err
 			}
-		}
+			bumpingConv = false
 
-		turn = nori.Turn{
-			ID:             turnID,
-			InputID:        input.ID,
-			NamespaceID:    txScope.NamespaceID,
-			AgentID:        txScope.AgentID,
-			ConversationID: convID,
-			ActorID:        actorID,
-			ActorName:      actorName,
-			Status:         nori.TurnPending,
-			UserMessageID:  userMsg.ID,
-			ModelOverride:  input.ModelOverride,
-			CreatedAt:      now,
-		}
-		turnPayload, err := json.Marshal(turn)
-		if err != nil {
-			return fmt.Errorf("conversation: encode turn: %w", err)
-		}
-		if _, err := tx.PutRecord(ctx, store.Record{
-			NamespaceID:   txScope.NamespaceID,
-			AgentID:       txScope.AgentID,
-			Kind:          store.KindTurn,
-			Key:           convRecordKey(convID, turn.ID),
-			Visibility:    nori.VisibilityAgentShared,
-			SourceActorID: actorID,
-			Payload:       turnPayload,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}, store.PutRecordOpts{CreateOnly: true}); err != nil {
-			return err
-		}
-
-		if persistUserMsg {
-			msgPayload, err := json.Marshal(userMsg)
+			inPayload, err := json.Marshal(input)
 			if err != nil {
-				return fmt.Errorf("conversation: encode user message: %w", err)
+				return fmt.Errorf("conversation: encode input: %w", err)
 			}
 			if _, err := tx.PutRecord(ctx, store.Record{
 				NamespaceID:   txScope.NamespaceID,
 				AgentID:       txScope.AgentID,
-				Kind:          store.KindMessage,
-				Key:           convRecordKey(convID, userMsg.ID),
+				Kind:          store.KindInput,
+				Key:           convRecordKey(convID, input.ID),
 				Visibility:    nori.VisibilityAgentShared,
 				SourceActorID: actorID,
-				Payload:       msgPayload,
+				Payload:       inPayload,
 				CreatedAt:     now,
 				UpdatedAt:     now,
 			}, store.PutRecordOpts{CreateOnly: true}); err != nil {
 				return err
 			}
-		}
 
-		evMap := map[string]any{
-			"turn_id":         turn.ID,
-			"input_id":        input.ID,
-			"conversation_id": convID,
-			"actor_id":        actorID,
-		}
-		if persistUserMsg && userMsg.ID != "" {
-			evMap["user_message_id"] = userMsg.ID
-			if len(userMsg.Attachments) > 0 {
-				evMap["attachments"] = userMsg.Attachments
+			turnID := r.newID("turn")
+			var userMsg nori.Message
+			if persistUserMsg {
+				userMsg = nori.Message{
+					ID:             r.newID("msg"),
+					TurnID:         turnID,
+					ConversationID: convID,
+					ActorID:        actorID,
+					ActorName:      actorName,
+					Role:           nori.RoleUser,
+					Text:           input.Text,
+					Parts:          cloneParts(input.Parts),
+					Attachments:    cloneAttachments(input.Attachments),
+					Metadata:       cloneValidJSON(input.Metadata),
+					Status:         nori.MessageCompleted,
+					CreatedAt:      now,
+				}
 			}
-			if len(userMsg.Metadata) > 0 {
-				evMap["metadata"] = userMsg.Metadata
-			}
-		}
-		evPayload, err := json.Marshal(evMap)
-		if err != nil {
-			return fmt.Errorf("conversation: encode turn.queued payload: %w", err)
-		}
-		if _, err := tx.AppendEvent(ctx, nori.Event{
-			ID:             r.newID("evt"),
-			NamespaceID:    txScope.NamespaceID,
-			AgentID:        txScope.AgentID,
-			ConversationID: convID,
-			TurnID:         turn.ID,
-			Kind:           "turn.queued",
-			Payload:        evPayload,
-			CreatedAt:      now,
-		}); err != nil {
-			return err
-		}
 
-		return tx.ScheduleWake(ctx, nori.ConversationLane(convID), now, now, "turn_queued")
-	})
+			turn = nori.Turn{
+				ID:             turnID,
+				InputID:        input.ID,
+				NamespaceID:    txScope.NamespaceID,
+				AgentID:        txScope.AgentID,
+				ConversationID: convID,
+				ActorID:        actorID,
+				ActorName:      actorName,
+				Status:         nori.TurnPending,
+				UserMessageID:  userMsg.ID,
+				ModelOverride:  input.ModelOverride,
+				CreatedAt:      now,
+			}
+			turnPayload, err := json.Marshal(turn)
+			if err != nil {
+				return fmt.Errorf("conversation: encode turn: %w", err)
+			}
+			if _, err := tx.PutRecord(ctx, store.Record{
+				NamespaceID:   txScope.NamespaceID,
+				AgentID:       txScope.AgentID,
+				Kind:          store.KindTurn,
+				Key:           convRecordKey(convID, turn.ID),
+				Visibility:    nori.VisibilityAgentShared,
+				SourceActorID: actorID,
+				Payload:       turnPayload,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}, store.PutRecordOpts{CreateOnly: true}); err != nil {
+				return err
+			}
+
+			if persistUserMsg {
+				msgPayload, err := json.Marshal(userMsg)
+				if err != nil {
+					return fmt.Errorf("conversation: encode user message: %w", err)
+				}
+				if _, err := tx.PutRecord(ctx, store.Record{
+					NamespaceID:   txScope.NamespaceID,
+					AgentID:       txScope.AgentID,
+					Kind:          store.KindMessage,
+					Key:           convRecordKey(convID, userMsg.ID),
+					Visibility:    nori.VisibilityAgentShared,
+					SourceActorID: actorID,
+					Payload:       msgPayload,
+					CreatedAt:     now,
+					UpdatedAt:     now,
+				}, store.PutRecordOpts{CreateOnly: true}); err != nil {
+					return err
+				}
+			}
+
+			evMap := map[string]any{
+				"turn_id":         turn.ID,
+				"input_id":        input.ID,
+				"conversation_id": convID,
+				"actor_id":        actorID,
+			}
+			if persistUserMsg && userMsg.ID != "" {
+				evMap["user_message_id"] = userMsg.ID
+				if len(userMsg.Attachments) > 0 {
+					evMap["attachments"] = userMsg.Attachments
+				}
+				if len(userMsg.Metadata) > 0 {
+					evMap["metadata"] = userMsg.Metadata
+				}
+			}
+			evPayload, err := json.Marshal(evMap)
+			if err != nil {
+				return fmt.Errorf("conversation: encode turn.queued payload: %w", err)
+			}
+			if _, err := tx.AppendEvent(ctx, nori.Event{
+				ID:             r.newID("evt"),
+				NamespaceID:    txScope.NamespaceID,
+				AgentID:        txScope.AgentID,
+				ConversationID: convID,
+				TurnID:         turn.ID,
+				Kind:           "turn.queued",
+				Payload:        evPayload,
+				CreatedAt:      now,
+			}); err != nil {
+				return err
+			}
+
+			return tx.ScheduleWake(ctx, nori.ConversationLane(convID), now, now, "turn_queued")
+		})
+		if lastErr == nil {
+			return turn, nil
+		}
+		if errors.Is(lastErr, nori.ErrConflict) && bumpingConv && attempt+1 < maxEnqueueAttempts {
+			continue
+		}
+		break
+	}
+	err = lastErr
 	if err != nil {
 		if errors.Is(err, nori.ErrConflict) && input.IdempotencyKey != "" {
 			if existing, ok, lookupErr := r.findTurnByIdempotencyKey(ctx, txScope, convID, input.ID, input.IdempotencyKey); lookupErr == nil && ok {
@@ -565,7 +654,8 @@ func (r *Runner) EnsureIntroduction(ctx context.Context, scope nori.Scope, audie
 	inputID := "in_" + hex.EncodeToString(sum[:16])
 	introPrompt := strings.TrimSpace(prompt)
 
-	for attempt := 0; attempt < 2; attempt++ {
+	const maxIntroAttempts = 8
+	for attempt := 0; attempt < maxIntroAttempts; attempt++ {
 		now := r.now()
 		created := false
 		creatingIntro := false
@@ -582,40 +672,56 @@ func (r *Runner) EnsureIntroduction(ctx context.Context, scope nori.Scope, audie
 				return nil
 			}
 
-			msgRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
-				Kind:      store.KindMessage,
-				KeyPrefix: convID + "/",
-				Limit:     1,
-			})
-			if err != nil {
-				return err
-			}
-			if len(msgRecs) > 0 {
-				return nil
+			isEmpty := func() (bool, error) {
+				msgRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+					Kind:      store.KindMessage,
+					KeyPrefix: convID + "/",
+					Limit:     1,
+				})
+				if err != nil {
+					return false, err
+				}
+				if len(msgRecs) > 0 {
+					return false, nil
+				}
+				inRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+					Kind:      store.KindInput,
+					KeyPrefix: convID + "/",
+					Limit:     1,
+				})
+				if err != nil {
+					return false, err
+				}
+				if len(inRecs) > 0 {
+					return false, nil
+				}
+				turnRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+					Kind:      store.KindTurn,
+					KeyPrefix: convID + "/",
+					Limit:     1,
+				})
+				if err != nil {
+					return false, err
+				}
+				return len(turnRecs) == 0, nil
 			}
 
-			inRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
-				Kind:      store.KindInput,
-				KeyPrefix: convID + "/",
-				Limit:     1,
-			})
-			if err != nil {
+			// Fast-path check before taking the conversation row lock.
+			empty, err := isEmpty()
+			if err != nil || !empty {
 				return err
-			}
-			if len(inRecs) > 0 {
-				return nil
 			}
 
-			turnRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
-				Kind:      store.KindTurn,
-				KeyPrefix: convID + "/",
-				Limit:     1,
-			})
-			if err != nil {
+			// Row-lock and bump conversation revision so a concurrent EnqueueInput or
+			// PostAssistantMessage cannot commit a first message in parallel under Read Committed.
+			if err := r.bumpConversationRevisionTx(ctx, tx, txScope, conv, now); err != nil {
 				return err
 			}
-			if len(turnRecs) > 0 {
-				return nil
+
+			// Re-verify emptiness after acquiring the row lock.
+			empty, err = isEmpty()
+			if err != nil || !empty {
+				return err
 			}
 
 			actorID := txScope.ActorID
@@ -721,7 +827,7 @@ func (r *Runner) EnsureIntroduction(ctx context.Context, scope nori.Scope, audie
 			if creatingIntro {
 				return false, nil
 			}
-			if attempt == 0 {
+			if attempt+1 < maxIntroAttempts {
 				continue
 			}
 		}
@@ -746,9 +852,9 @@ func (r *Runner) EnqueueReactionWake(ctx context.Context, scope nori.Scope, audi
 	if !nori.ValidID(messageID) {
 		return nori.Turn{}, fmt.Errorf("%w: message_id %q", nori.ErrInvalidID, messageID)
 	}
-	emoji = strings.TrimSpace(emoji)
-	if emoji == "" {
-		return nori.Turn{}, fmt.Errorf("%w: emoji is required", nori.ErrInvalidID)
+	emoji, err := validateReactionEmoji(emoji)
+	if err != nil {
+		return nori.Turn{}, err
 	}
 	if audience == "" {
 		audience = scope.EffectiveAudience()
@@ -786,16 +892,16 @@ func (r *Runner) EnqueueReactionWake(ctx context.Context, scope nori.Scope, audi
 				actorID = conv.OwnerActorID
 			}
 
+			// Prefer the stored message text over caller-supplied excerpt whenever the
+			// referenced message exists so a caller cannot spoof assistant text.
 			effectiveExcerpt := clippedExcerpt
-			if effectiveExcerpt == "" {
-				if msgRec, gErr := tx.GetRecord(ctx, store.KindMessage, convRecordKey(convID, messageID)); gErr == nil {
-					var targetMsg nori.Message
-					if json.Unmarshal(msgRec.Payload, &targetMsg) == nil {
-						effectiveExcerpt = clipReactionExcerpt(strings.TrimSpace(targetMsg.Text), 140)
-					}
-				} else if !errors.Is(gErr, nori.ErrNotFound) {
-					return gErr
+			if msgRec, gErr := tx.GetRecord(ctx, store.KindMessage, convRecordKey(convID, messageID)); gErr == nil {
+				var targetMsg nori.Message
+				if json.Unmarshal(msgRec.Payload, &targetMsg) == nil {
+					effectiveExcerpt = clipReactionExcerpt(strings.TrimSpace(targetMsg.Text), 140)
 				}
+			} else if !errors.Is(gErr, nori.ErrNotFound) {
+				return gErr
 			}
 
 			type pendingTurnEntry struct {
@@ -847,8 +953,10 @@ func (r *Runner) EnqueueReactionWake(ctx context.Context, scope nori.Scope, audi
 					if !ok {
 						continue
 					}
-					if conv.Audience == nori.AudienceShared && actorID != "" && existing.ActorID != "" && existing.ActorID != actorID {
-						continue
+					if conv.Audience == nori.AudienceShared {
+						if actorID == "" || existing.ActorID == "" || existing.ActorID != actorID {
+							continue
+						}
 					}
 					var meta map[string]any
 					if len(bytes.TrimSpace(existing.Metadata)) == 0 || json.Unmarshal(existing.Metadata, &meta) != nil || meta == nil {
@@ -1408,7 +1516,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		CurrentInput:    input,
 	})
 
-	untrustedTurn := input.Kind == "task_notification" || input.Kind == "intro"
+	untrustedTurn := input.Kind == "task_notification" || input.Kind == "intro" || input.Kind == "reaction"
 	var (
 		outerTools   []nori.ToolSpec
 		directByName map[string]nori.ExtensionTool
@@ -2906,71 +3014,88 @@ func (r *Runner) PostAssistantMessage(
 	now := r.now()
 	var msg nori.Message
 
-	err := r.cfg.Store.WithTx(ctx, txScope, func(tx store.Tx) error {
-		conv, err := r.ensureConversationTx(ctx, tx, txScope, audience, now)
-		if err != nil {
-			return err
-		}
-		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID) {
-			return nori.ErrUnauthorized
-		}
-		if conv.Status == nori.ConversationArchived {
-			return nori.ErrConflict
-		}
+	var err error
+	for attempt := 0; attempt < 8; attempt++ {
+		bumpingConv := false
+		err = r.cfg.Store.WithTx(ctx, txScope, func(tx store.Tx) error {
+			conv, err := r.ensureConversationTx(ctx, tx, txScope, audience, now)
+			if err != nil {
+				return err
+			}
+			if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID) {
+				return nori.ErrUnauthorized
+			}
+			if conv.Status == nori.ConversationArchived {
+				return nori.ErrConflict
+			}
 
-		msg = nori.Message{
-			ID:             r.newID("msg"),
-			ConversationID: convID,
-			ActorID:        txScope.AgentID,
-			Role:           nori.RoleAssistant,
-			Text:           replyText,
-			Parts:          cloneParts(mergedParts),
-			Status:         nori.MessageCompleted,
-			CreatedAt:      now,
-		}
-		payload, err := json.Marshal(msg)
-		if err != nil {
-			return fmt.Errorf("conversation: encode assistant message: %w", err)
-		}
-		if _, err := tx.PutRecord(ctx, store.Record{
-			NamespaceID:   txScope.NamespaceID,
-			AgentID:       txScope.AgentID,
-			Kind:          store.KindMessage,
-			Key:           convRecordKey(convID, msg.ID),
-			Visibility:    nori.VisibilityAgentShared,
-			SourceActorID: txScope.ActorID,
-			Payload:       payload,
-			CreatedAt:     now,
-			UpdatedAt:     now,
-		}, store.PutRecordOpts{CreateOnly: true}); err != nil {
-			return err
-		}
+			bumpingConv = true
+			if err := r.bumpConversationRevisionTx(ctx, tx, txScope, conv, now); err != nil {
+				return err
+			}
+			bumpingConv = false
 
-		evMap := map[string]any{
-			"message_id":      msg.ID,
-			"conversation_id": convID,
-			"actor_id":        msg.ActorID,
-			"role":            msg.Role,
-			"text":            msg.Text,
-		}
-		if len(msg.Parts) > 0 {
-			evMap["parts"] = msg.Parts
-		}
-		evPayload, err := json.Marshal(evMap)
-		if err != nil {
-			return fmt.Errorf("conversation: encode message.created payload: %w", err)
-		}
-		_, err = tx.AppendEvent(ctx, nori.Event{
-			ID:             r.newID("evt"),
-			NamespaceID:    txScope.NamespaceID,
-			AgentID:        txScope.AgentID,
-			ConversationID: convID,
-			Kind:           "message.created",
-			Payload:        evPayload,
-			CreatedAt:      now,
+			msg = nori.Message{
+				ID:             r.newID("msg"),
+				ConversationID: convID,
+				ActorID:        txScope.AgentID,
+				Role:           nori.RoleAssistant,
+				Text:           replyText,
+				Parts:          cloneParts(mergedParts),
+				Status:         nori.MessageCompleted,
+				CreatedAt:      now,
+			}
+			payload, err := json.Marshal(msg)
+			if err != nil {
+				return fmt.Errorf("conversation: encode assistant message: %w", err)
+			}
+			if _, err := tx.PutRecord(ctx, store.Record{
+				NamespaceID:   txScope.NamespaceID,
+				AgentID:       txScope.AgentID,
+				Kind:          store.KindMessage,
+				Key:           convRecordKey(convID, msg.ID),
+				Visibility:    nori.VisibilityAgentShared,
+				SourceActorID: txScope.ActorID,
+				Payload:       payload,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			}, store.PutRecordOpts{CreateOnly: true}); err != nil {
+				return err
+			}
+
+			evMap := map[string]any{
+				"message_id":      msg.ID,
+				"conversation_id": convID,
+				"actor_id":        msg.ActorID,
+				"role":            msg.Role,
+				"text":            msg.Text,
+			}
+			if len(msg.Parts) > 0 {
+				evMap["parts"] = msg.Parts
+			}
+			evPayload, err := json.Marshal(evMap)
+			if err != nil {
+				return fmt.Errorf("conversation: encode message.created payload: %w", err)
+			}
+			_, err = tx.AppendEvent(ctx, nori.Event{
+				ID:             r.newID("evt"),
+				NamespaceID:    txScope.NamespaceID,
+				AgentID:        txScope.AgentID,
+				ConversationID: convID,
+				Kind:           "message.created",
+				Payload:        evPayload,
+				CreatedAt:      now,
+			})
+			return err
 		})
-		return err
-	})
+		if err == nil {
+			break
+		}
+		if errors.Is(err, nori.ErrConflict) && bumpingConv && attempt+1 < 8 {
+			continue
+		}
+		break
+	}
 	if err != nil {
 		return nori.Message{}, err
 	}
@@ -3253,23 +3378,31 @@ func extractMetadataStringSlice(meta json.RawMessage, key string) []string {
 	return out
 }
 
+const maxAssistantResultIDs = 64
+
 func resolveAssistantRunID(commands []nori.TaskCommand, inputMeta json.RawMessage) string {
 	for _, cmd := range commands {
 		if cmd.Kind == nori.CmdDispatch {
-			if id := strings.TrimSpace(cmd.TaskID); id != "" {
+			if id := strings.TrimSpace(cmd.TaskID); nori.ValidID(id) {
 				return id
 			}
 		}
 	}
-	return extractMetadataString(inputMeta, "run_id")
+	if id := extractMetadataString(inputMeta, "run_id"); nori.ValidID(id) {
+		return id
+	}
+	return ""
 }
 
 func extractAssistantResultIDs(parts []json.RawMessage, inputMeta json.RawMessage) []string {
 	seen := make(map[string]struct{})
 	var out []string
 	add := func(raw string) {
+		if len(out) >= maxAssistantResultIDs {
+			return
+		}
 		id := strings.TrimSpace(raw)
-		if id == "" {
+		if !nori.ValidID(id) {
 			return
 		}
 		if _, exists := seen[id]; exists {
