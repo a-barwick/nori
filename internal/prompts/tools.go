@@ -13,22 +13,22 @@ func ConversationTools() []nori.ToolSpec {
 	tools := []nori.ToolSpec{
 		{
 			Name:        "answer",
-			Description: "Reply to an active background task's current pending question_id. Ends this turn immediately (no follow-up tool-result turn)—always emit a warm 3-7 word text reply before calling.",
+			Description: "Reply to an active background task's current pending question_id.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string","description":"The user's answer or decision."},"question_id":{"type":"string","description":"Exact current question_id from task records."},"task_id":{"type":"string","description":"Exact task_id from task records."}},"required":["task_id","question_id","answer"]}`),
 		},
 		{
 			Name:        "dispatch",
-			Description: "Start a background task for external tool use, research, file inspection, or multi-step work. Ends this turn immediately (no follow-up tool-result turn)—always emit a warm, specific 3-7 word text reply before calling.",
+			Description: "Start a background task for external tool use, research, file inspection, or multi-step work.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"attachments":{"type":"array","items":{"type":"string"},"description":"Optional attachment IDs to include in this task."},"for":{"type":"string","description":"Optional parent task_id when settling a work request."},"question_id":{"type":"string","description":"Optional parent question_id when settling a work request."},"request":{"type":"string","description":"Full task request preserving user constraints, fallbacks, exclusions, and relative times."},"title":{"type":"string","description":"Optional short 3-6 word plain title for this task."}},"required":["request"]}`),
 		},
 		{
 			Name:        "forget",
-			Description: "Delete an existing Core Memory entry by its exact memory_id. Ends this turn immediately—include a brief warm 3-7 word text reply before calling.",
+			Description: "Delete an existing Core Memory entry by its exact memory_id.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"memory_id":{"type":"string","description":"Exact Core Memory ID to delete."}},"required":["memory_id"]}`),
 		},
 		{
 			Name:        "hold",
-			Description: "Defer a user follow-up question that depends on an unfinished task without modifying the task. Ends this turn immediately (no follow-up tool-result turn)—always emit a warm 3-7 word text reply before calling.",
+			Description: "Defer a user follow-up question that depends on an unfinished task without modifying the task.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"question":{"type":"string","description":"The user's follow-up question to answer once the task settles."},"task_id":{"type":"string","description":"Exact task_id of the unfinished task."}},"required":["task_id","question"]}`),
 		},
 		{
@@ -38,17 +38,17 @@ func ConversationTools() []nori.ToolSpec {
 		},
 		{
 			Name:        "remember",
-			Description: "Save or update a durable Core Memory fact or preference stated by the user. Ends this turn immediately—include a brief warm 3-7 word text reply before calling.",
+			Description: "Save or update a durable Core Memory fact or preference stated by the user.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"about":{"type":"string","description":"Who the memory is about (e.g. 'the user' or a person's name)."},"content":{"type":"string","description":"Concise third-person fact or preference (<= 2000 bytes)."},"replaces":{"type":"string","description":"Optional existing Core Memory ID being updated."},"section":{"type":"string","description":"Optional category label."}},"required":["about","content"]}`),
 		},
 		{
 			Name:        "steer",
-			Description: "Update an active background task with a correction or additional constraint. Ends this turn immediately (no follow-up tool-result turn)—always emit a warm 3-7 word text reply before calling.",
+			Description: "Update an active background task with a correction or additional constraint.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"interrupt":{"type":"boolean","description":"True for explicit replacements; false for additive constraints."},"task_id":{"type":"string","description":"Exact task_id from task records."},"text":{"type":"string","description":"Updated instruction or constraint."}},"required":["task_id","text"]}`),
 		},
 		{
 			Name:        "stop",
-			Description: "Request cancellation of an active background task. Ends this turn immediately (no follow-up tool-result turn)—always emit a warm 3-7 word text reply before calling.",
+			Description: "Request cancellation of an active background task.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"reason":{"type":"string","description":"Optional brief reason for stopping."},"task_id":{"type":"string","description":"Exact task_id from task records."}},"required":["task_id"]}`),
 		},
 	}
