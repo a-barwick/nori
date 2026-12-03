@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/a-barwick/nori/pkg/nori"
 	"github.com/a-barwick/nori/pkg/runtime"
@@ -271,8 +272,25 @@ func runWaveEConformance(t *testing.T, newStore func(t *testing.T) *runtime.Stor
 		if err != nil || promotedLog.Section != "Trails" {
 			t.Fatalf("PromoteDailyLogEntry: err=%v mem=%+v", err, promotedLog)
 		}
-		if err := rt.ForgetDailyLogEntry(ctx, aliceScope, today, demotedEntry.ID); err != nil {
+		disposableLog, err := rt.AppendDailyLog(ctx, aliceScope, nori.AudiencePrivate, nori.DailyLogEntry{
+			Date:    today,
+			Section: "Context",
+			Content: "Pick up dry cleaning on Elm Street",
+		})
+		if err != nil {
+			t.Fatalf("AppendDailyLog disposable: %v", err)
+		}
+		if err := rt.ForgetDailyLogEntry(ctx, aliceScope, today, disposableLog.ID); err != nil {
 			t.Fatalf("ForgetDailyLogEntry: %v", err)
+		}
+		if remaining, err := rt.GetDailyLogsByDate(ctx, aliceScope, nori.AudiencePrivate, today); err != nil {
+			t.Fatalf("GetDailyLogsByDate after forget: %v", err)
+		} else {
+			for _, e := range remaining {
+				if e.ID == disposableLog.ID {
+					t.Fatalf("forgotten daily log entry %s still present", disposableLog.ID)
+				}
+			}
 		}
 
 		// 4. SearchMemories audience isolation & Dream smoke check.
@@ -317,6 +335,208 @@ func runWaveEConformance(t *testing.T, newStore func(t *testing.T) *runtime.Stor
 		mu.Unlock()
 		if !strings.Contains(gotMR, "Cedar") || !strings.Contains(gotMS, "Cedar") || !strings.Contains(gotMG, "Cedar") {
 			t.Fatalf("inner memory tools missing Cedar: read=%s search=%s get=%s", gotMR, gotMS, gotMG)
+		}
+	})
+
+	t.Run("CodexRemediationSecurityAndIsolation", func(t *testing.T) {
+		st := newStore(t)
+		rt, err := runtime.New(st, nori.Surface{
+			Identity: "Neutral assistant.",
+			ModelResolver: &confStubResolver{
+				handler: func(_ nori.ModelTarget, _ nori.ModelRequest) (nori.ModelResponse, error) {
+					return nori.ModelResponse{Text: "ok"}, nil
+				},
+			},
+		}, runtime.Options{WorkerID: "conf_remediation"})
+		if err != nil {
+			t.Fatalf("runtime.New: %v", err)
+		}
+		defer func() { _ = rt.Close() }()
+
+		alicePriv := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_priv_alice", ActorID: "alice", Audience: nori.AudiencePrivate}
+		aliceShared := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_shared_team", ActorID: "alice", Audience: nori.AudienceShared}
+		bobShared := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_shared_team", ActorID: "bob", Audience: nori.AudienceShared}
+		adminOnShared := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_shared_team", ActorID: "alice", Audience: nori.AudiencePrivate, IsAdmin: true}
+		emptyActorPriv := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_priv_alice", Audience: nori.AudiencePrivate}
+
+		// Create both stored private and shared conversations via real turns.
+		if _, err := rt.ExecuteTurnSync(ctx, alicePriv, nori.AudiencePrivate, nori.Input{ID: "in_priv", Text: "Private hello"}); err != nil {
+			t.Fatalf("ExecuteTurnSync private: %v", err)
+		}
+		if _, err := rt.ExecuteTurnSync(ctx, aliceShared, nori.AudienceShared, nori.Input{ID: "in_shared", Text: "Shared hello"}); err != nil {
+			t.Fatalf("ExecuteTurnSync shared: %v", err)
+		}
+
+		// H1: DispatchTask binds to stored conversation audience for ALL callers (including admins).
+		if _, err := rt.DispatchTask(ctx, adminOnShared, nori.AudiencePrivate, "Bad cross-audience", "Leak private into shared", 0.5); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H1: admin DispatchTask(AudiencePrivate) targeting shared conv must fail ErrUnauthorized, got %v", err)
+		}
+		if _, err := rt.DispatchTask(ctx, nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_priv_alice", ActorID: "bob", Audience: nori.AudienceShared}, nori.AudienceShared, "Bad shared on private", "Access private conv as shared", 0.5); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H1: DispatchTask(AudienceShared) targeting private conv must fail ErrUnauthorized, got %v", err)
+		}
+		if _, err := rt.DispatchTask(ctx, emptyActorPriv, nori.AudiencePrivate, "Empty actor", "No actor", 0.5); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H1: non-admin empty ActorID DispatchTask on private conv must fail ErrUnauthorized, got %v", err)
+		}
+
+		// H2: Working Memory ownership for empty ActorID and standalone/missing conversations.
+		if _, err := rt.SaveWorkingMemory(ctx, alicePriv, nori.WorkingMemory{
+			ConversationID: "conv_priv_alice",
+			Gist:           "Alice private notes",
+			Items:          []nori.WorkingSummaryItem{{ID: "wm_p1", Quote: "private", SourceInputID: "in_priv", SourceActorID: "alice", Text: "Alice private item"}},
+		}, 0); err != nil {
+			t.Fatalf("SaveWorkingMemory alicePriv: %v", err)
+		}
+		if _, err := rt.GetWorkingMemory(ctx, emptyActorPriv, "conv_priv_alice"); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H2: empty ActorID GetWorkingMemory on private conv must fail ErrUnauthorized, got %v", err)
+		}
+		if _, err := rt.DismissWorkingMemoryItem(ctx, emptyActorPriv, "conv_priv_alice", "wm_p1", 0); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H2: empty ActorID DismissWorkingMemoryItem on private conv must fail ErrUnauthorized, got %v", err)
+		}
+		// Standalone WM (no stored Conversation record): Bob cannot read Alice's standalone WM,
+		// and Alice cannot promote standalone or private WM into AudienceShared!
+		standaloneAlice := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_orphan", ActorID: "alice", Audience: nori.AudiencePrivate}
+		standaloneBob := nori.Scope{NamespaceID: "ns_rem", AgentID: "nori", ConversationID: "conv_orphan", ActorID: "bob", Audience: nori.AudiencePrivate}
+		if _, err := rt.SaveWorkingMemory(ctx, standaloneAlice, nori.WorkingMemory{
+			ConversationID: "conv_orphan",
+			Gist:           "Standalone notes",
+			Items:          []nori.WorkingSummaryItem{{ID: "wm_o1", Quote: "secret", SourceInputID: "in_o", SourceActorID: "alice", Text: "Standalone secret"}},
+		}, 0); err != nil {
+			t.Fatalf("SaveWorkingMemory standalone: %v", err)
+		}
+		if _, err := rt.GetWorkingMemory(ctx, standaloneBob, "conv_orphan"); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H2: Bob reading Alice's standalone WM must fail ErrUnauthorized, got %v", err)
+		}
+		if _, _, err := rt.PromoteWorkingMemoryItem(ctx, standaloneAlice, nori.AudienceShared, "conv_orphan", "wm_o1", runtime.PromoteMemoryRequest{}); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H2: promoting standalone WM into AudienceShared must fail ErrUnauthorized, got %v", err)
+		}
+		if _, _, err := rt.PromoteWorkingMemoryItem(ctx, alicePriv, nori.AudienceShared, "conv_priv_alice", "wm_p1", runtime.PromoteMemoryRequest{}); !errors.Is(err, nori.ErrUnauthorized) {
+			t.Fatalf("H2: promoting private conv WM into AudienceShared must fail ErrUnauthorized, got %v", err)
+		}
+
+		// H7: Same-ID daily log on another date must NOT be deleted when forgetting date A.
+		if _, err := rt.AppendDailyLog(ctx, alicePriv, nori.AudiencePrivate, nori.DailyLogEntry{
+			ID:      "shared_log_id_1",
+			Date:    "2026-12-01",
+			Section: "Context",
+			Content: "Met vendor Cobalt regarding Q4 invoice",
+		}); err != nil {
+			t.Fatalf("AppendDailyLog 12-01: %v", err)
+		}
+		if _, err := rt.AppendDailyLog(ctx, alicePriv, nori.AudiencePrivate, nori.DailyLogEntry{
+			ID:      "shared_log_id_1",
+			Date:    "2026-12-02",
+			Section: "Context",
+			Content: "Booked hiking permit for Yosemite Valley",
+		}); err != nil {
+			t.Fatalf("AppendDailyLog 12-02: %v", err)
+		}
+		if err := rt.ForgetDailyLogEntry(ctx, alicePriv, "2026-12-01", "shared_log_id_1"); err != nil {
+			t.Fatalf("ForgetDailyLogEntry 12-01: %v", err)
+		}
+		day1, err := rt.GetDailyLogsByDate(ctx, alicePriv, nori.AudiencePrivate, "2026-12-01")
+		if err != nil || len(day1) != 0 {
+			t.Fatalf("H7: 2026-12-01 should be empty after forget, got err=%v logs=%+v", err, day1)
+		}
+		day2, err := rt.GetDailyLogsByDate(ctx, alicePriv, nori.AudiencePrivate, "2026-12-02")
+		if err != nil || len(day2) != 1 || day2[0].ID != "shared_log_id_1" || !strings.Contains(day2[0].Content, "Yosemite") {
+			t.Fatalf("H7: 2026-12-02 same-ID entry must survive, got err=%v logs=%+v", err, day2)
+		}
+
+		// H10: Short facts and verbatim source quotes match and redact reliably.
+		shortMem, err := rt.Remember(ctx, alicePriv, nori.AudiencePrivate, runtime.RememberRequest{
+			Content:       "Uses Go",
+			Quote:         "I swear by Go daily",
+			About:         "the user",
+			SourceInputID: "in_short",
+		})
+		if err != nil {
+			t.Fatalf("Remember short fact: %v", err)
+		}
+		if err := rt.Forget(ctx, alicePriv, shortMem.ID); err != nil {
+			t.Fatalf("Forget short fact: %v", err)
+		}
+		shortTombs, err := rt.ListMemoryTombstones(ctx, alicePriv, nori.AudiencePrivate)
+		if err != nil {
+			t.Fatalf("ListMemoryTombstones: %v", err)
+		}
+		redShort, chShort := runtime.RedactForgottenSpans("Uses Go.", "in_other", shortTombs)
+		if !chShort || strings.Contains(redShort, "Uses Go") {
+			t.Fatalf("H10: short fact not redacted: changed=%v out=%q", chShort, redShort)
+		}
+		redQuote, chQuote := runtime.RedactForgottenSpans("I swear by Go daily, and I also bike to work.", "in_other", shortTombs)
+		if !chQuote || strings.Contains(redQuote, "swear by Go") || !strings.Contains(redQuote, "bike to work") {
+			t.Fatalf("H10: verbatim quote not redacted cleanly: changed=%v out=%q", chQuote, redQuote)
+		}
+
+		// H11: Bob saving matching shared memory must NOT clear Alice's shared tombstone.
+		aliceSharedMem, err := rt.Remember(ctx, aliceShared, nori.AudienceShared, runtime.RememberRequest{
+			Content: "Team roadmap targets Q3 Helios launch",
+			About:   "the team",
+			Section: "Roadmap",
+		})
+		if err != nil {
+			t.Fatalf("Remember shared alice: %v", err)
+		}
+		if err := rt.Forget(ctx, aliceShared, aliceSharedMem.ID); err != nil {
+			t.Fatalf("Forget shared alice: %v", err)
+		}
+		if _, err := rt.Remember(ctx, bobShared, nori.AudienceShared, runtime.RememberRequest{
+			Content: "Team roadmap targets Q3 Helios launch",
+			About:   "the team",
+			Section: "Roadmap",
+		}); err != nil {
+			t.Fatalf("Remember shared bob: %v", err)
+		}
+		sharedTombsAfterBob, err := rt.ListMemoryTombstones(ctx, aliceShared, nori.AudienceShared)
+		if err != nil || len(sharedTombsAfterBob) != 1 {
+			t.Fatalf("H11: Bob must NOT clear Alice's shared tombstone, got err=%v tombs=%+v", err, sharedTombsAfterBob)
+		}
+		// Alice re-saving DOES clear Alice's own shared tombstone.
+		if _, err := rt.Remember(ctx, aliceShared, nori.AudienceShared, runtime.RememberRequest{
+			Content: "Team roadmap targets Q3 Helios launch",
+			About:   "the team",
+			Section: "Roadmap",
+		}); err != nil {
+			t.Fatalf("Remember shared alice re-add: %v", err)
+		}
+		sharedTombsAfterAlice, err := rt.ListMemoryTombstones(ctx, aliceShared, nori.AudienceShared)
+		if err != nil || len(sharedTombsAfterAlice) != 0 {
+			t.Fatalf("H11: Alice re-saving should clear her own tombstone, got err=%v tombs=%+v", err, sharedTombsAfterAlice)
+		}
+
+		// M1: SearchMemories with Unicode dotted capital 'İ' produces valid UTF-8 snippet without panicking.
+		if _, err := rt.Remember(ctx, alicePriv, nori.AudiencePrivate, runtime.RememberRequest{
+			Content: "İSTANBUL roastery makes great espresso beans for mornings",
+			About:   "the user",
+			Section: "Coffee",
+		}); err != nil {
+			t.Fatalf("Remember Turkish Unicode: %v", err)
+		}
+		uniHits, err := rt.SearchMemories(ctx, alicePriv, nori.AudiencePrivate, "espresso", "core", 5)
+		if err != nil || len(uniHits) == 0 || !utf8.ValidString(uniHits[0].Snippet) {
+			t.Fatalf("M1: Unicode snippet failed: err=%v hits=%+v", err, uniHits)
+		}
+
+		// M2: Promoting a shared daily log with edited Content attributes SourceActorID to editor & clears Quote/SourceInputID.
+		aliceSharedLog, err := rt.AppendDailyLog(ctx, aliceShared, nori.AudienceShared, nori.DailyLogEntry{
+			Date:          "2026-12-02",
+			Section:       "Decisions",
+			Content:       "Alice proposed Tuesday standup",
+			Quote:         "Let's move standup to Tuesday",
+			SourceInputID: "in_shared",
+		})
+		if err != nil {
+			t.Fatalf("AppendDailyLog shared: %v", err)
+		}
+		reauthored, err := rt.PromoteDailyLogEntry(ctx, bobShared, nori.AudienceShared, "2026-12-02", aliceSharedLog.ID, runtime.PromoteMemoryRequest{
+			Content: "Team agreed on Wednesday standup",
+			Section: "Process",
+		})
+		if err != nil {
+			t.Fatalf("PromoteDailyLogEntry reauthored by Bob: %v", err)
+		}
+		if reauthored.SourceActorID != "bob" || reauthored.SourceInputID != "" || reauthored.Quote != "" {
+			t.Fatalf("M2: reauthored promoted memory must attribute to bob with empty SourceInputID/Quote, got %+v", reauthored)
 		}
 	})
 }

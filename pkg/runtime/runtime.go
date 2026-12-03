@@ -656,20 +656,43 @@ func (r *Runtime) DispatchTask(
 	}
 	var tr nori.TaskRun
 	err := r.store.WithTx(ctx, txScope, func(tx store.Tx) error {
-		if scope.ConversationID != "" && !scope.IsAdmin {
+		effectiveAudience := audience
+		if scope.ConversationID != "" {
 			if rec, gErr := tx.GetRecord(ctx, store.KindConversation, scope.ConversationID); gErr == nil {
 				var conv nori.Conversation
-				if uErr := json.Unmarshal(rec.Payload, &conv); uErr == nil && conv.Audience == nori.AudiencePrivate && conv.OwnerActorID != "" {
-					if audience == nori.AudienceShared || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID {
+				if uErr := json.Unmarshal(rec.Payload, &conv); uErr != nil {
+					return fmt.Errorf("runtime: decode conversation %q: %w", scope.ConversationID, uErr)
+				}
+				if conv.Audience.Valid() {
+					// Strictly bind task audience to the stored conversation's audience for ALL
+					// callers (including admins): never allow AudiencePrivate on a shared thread
+					// (which would leak private memories) or AudienceShared on a private thread.
+					if conv.Audience != audience {
+						return nori.ErrUnauthorized
+					}
+					effectiveAudience = conv.Audience
+				}
+				if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin {
+					if conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID {
 						return nori.ErrUnauthorized
 					}
 				}
 			} else if !errors.Is(gErr, nori.ErrNotFound) {
 				return gErr
+			} else if audience == nori.AudiencePrivate && !scope.IsAdmin && scope.ActorID == "" {
+				return nori.ErrUnauthorized
 			}
+		} else if audience == nori.AudiencePrivate && !scope.IsAdmin && scope.ActorID == "" {
+			return nori.ErrUnauthorized
+		}
+
+		dispatchScope := txScope
+		dispatchScope.Audience = effectiveAudience
+		if effectiveAudience == nori.AudienceShared {
+			dispatchScope.IsAdmin = false
 		}
 		var err error
-		tr, err = r.tasks.Dispatch(ctx, tx, txScope, audience, nori.Turn{
+		tr, err = r.tasks.Dispatch(ctx, tx, dispatchScope, effectiveAudience, nori.Turn{
 			ConversationID: scope.ConversationID,
 			ActorID:        scope.ActorID,
 			ActorName:      scope.ActorName,

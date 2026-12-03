@@ -75,6 +75,11 @@ func (s *Service) SearchMemories(
 	hits := make([]nori.MemorySearchHit, 0)
 
 	err = s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		tombstones, err := s.listMemoryTombstonesTx(ctx, tx, aud, txScope)
+		if err != nil {
+			return err
+		}
+
 		// 1. Layer 1: Core Memory
 		if normLayer == "" || normLayer == nori.MemoryLayerCore {
 			recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindCoreMemory})
@@ -143,6 +148,16 @@ func (s *Service) SearchMemories(
 				if !canReadMemoryRecord(aud, txScope, entry.Visibility, entry.SourceActorID) {
 					continue
 				}
+				suppressed := false
+				for _, tomb := range tombstones {
+					if tombstoneAppliesToRecord(tomb, entry.Visibility, entry.SourceActorID) && MatchesDailyLogEntry(tomb, entry) {
+						suppressed = true
+						break
+					}
+				}
+				if suppressed {
+					continue
+				}
 				docText := joinNonEmpty(" ", entry.Date, entry.About, entry.Section, entry.Content)
 				score, ok := scoreMemoryDocument(qSpec, docText, 1.0)
 				if !ok {
@@ -201,6 +216,24 @@ func (s *Service) SearchMemories(
 					}
 					if !canReadWorkingMemoryRecord(aud, txScope, wmRec, convByID) {
 						continue
+					}
+					if len(tombstones) > 0 {
+						var convPtr *nori.Conversation
+						if c, ok := convByID[wm.ConversationID]; ok {
+							cc := c
+							convPtr = &cc
+						}
+						applicable := make([]nori.MemoryTombstone, 0, len(tombstones))
+						for _, tomb := range tombstones {
+							if tombstoneAppliesToWorkingMemory(tomb, wmRec, convPtr) {
+								applicable = append(applicable, tomb)
+							}
+						}
+						if len(applicable) > 0 {
+							if scrubbed, _ := ScrubWorkingMemory(&wm, applicable); scrubbed != nil {
+								wm = *scrubbed
+							}
+						}
 					}
 					vis := nori.VisibilityAgentShared
 					if c, ok := convByID[wm.ConversationID]; ok && c.Audience == nori.AudiencePrivate {
@@ -472,14 +505,13 @@ func buildMemorySnippet(text string, q searchQuerySpec) string {
 	if len(text) <= maxMemorySnippetBytes {
 		return text
 	}
-	lower := strings.ToLower(text)
 	pos := -1
 	if q.rawLower != "" {
-		pos = strings.Index(lower, q.rawLower)
+		pos = findCaseInsensitiveOrigByteOffset(text, q.rawLower)
 	}
 	if pos < 0 {
 		for _, tok := range q.rawTokens {
-			if idx := strings.Index(lower, tok); idx >= 0 {
+			if idx := findCaseInsensitiveOrigByteOffset(text, tok); idx >= 0 {
 				pos = idx
 				break
 			}
@@ -489,6 +521,9 @@ func buildMemorySnippet(text string, q searchQuerySpec) string {
 		return clipUTF8(text, maxMemorySnippetBytes)
 	}
 	start := pos - 80
+	if start >= len(text) {
+		start = len(text) - 1
+	}
 	for start > 0 && !utf8.RuneStart(text[start]) {
 		start--
 	}
@@ -496,12 +531,40 @@ func buildMemorySnippet(text string, q searchQuerySpec) string {
 	return "…" + clipped
 }
 
+func findCaseInsensitiveOrigByteOffset(text, lowerNeedle string) int {
+	if lowerNeedle == "" || text == "" {
+		return -1
+	}
+	var lowerBuf strings.Builder
+	lowerBuf.Grow(len(text))
+	origOffsets := make([]int, 0, len(text))
+	for origPos, r := range text {
+		folded := strings.ToLower(string(r))
+		lowerBuf.WriteString(folded)
+		for range len(folded) {
+			origOffsets = append(origOffsets, origPos)
+		}
+	}
+	idx := strings.Index(lowerBuf.String(), lowerNeedle)
+	if idx < 0 || idx >= len(origOffsets) {
+		return -1
+	}
+	return origOffsets[idx]
+}
+
 func clipUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
 	if len(s) <= maxBytes {
 		return s
 	}
 	if maxBytes <= 3 {
-		return s[:maxBytes]
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		return s[:cut]
 	}
 	cut := maxBytes - 3
 	for cut > 0 && !utf8.RuneStart(s[cut]) {

@@ -784,6 +784,22 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		}
 		if len(tombstones) > 0 {
 			workingMemory, _ = memory.ScrubWorkingMemory(workingMemory, tombstones)
+			if len(dailyLogs) > 0 {
+				filteredLogs := make([]nori.DailyLogEntry, 0, len(dailyLogs))
+				for _, dl := range dailyLogs {
+					matched := false
+					for _, tomb := range tombstones {
+						if memory.MatchesDailyLogEntry(tomb, dl) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						filteredLogs = append(filteredLogs, dl)
+					}
+				}
+				dailyLogs = filteredLogs
+			}
 		}
 	}
 	if r.cfg.Skills != nil {
@@ -797,8 +813,20 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 	if len(tombstones) > 0 && len(recentHistory) > 0 {
 		promptHistory = make([]nori.Message, len(recentHistory))
 		for i, msg := range recentHistory {
-			if redacted, changed := memory.RedactForgottenSpans(msg.Text, turnInputIDs[msg.TurnID], tombstones); changed {
+			srcInputID := turnInputIDs[msg.TurnID]
+			if redacted, changed := memory.RedactForgottenSpans(msg.Text, srcInputID, tombstones); changed {
 				msg.Text = redacted
+			}
+			if len(msg.Parts) > 0 {
+				parts := make([]json.RawMessage, len(msg.Parts))
+				for j, part := range msg.Parts {
+					if rPart, changed := memory.RedactForgottenJSON(part, srcInputID, tombstones); changed {
+						parts[j] = rPart
+					} else {
+						parts[j] = part
+					}
+				}
+				msg.Parts = parts
 			}
 			promptHistory[i] = msg
 		}

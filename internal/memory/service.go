@@ -29,6 +29,10 @@ const (
 	defaultConsolidationLeaseTTL = 30 * time.Second
 )
 
+// errTombstoned is an internal sentinel returned when a write-time tombstone
+// check blocks automated compaction from recreating a forgotten memory.
+var errTombstoned = errors.New("memory: suppressed by durable forget tombstone")
+
 // RememberRequest describes a Core Memory creation or optimistic-CAS replacement.
 type RememberRequest struct {
 	Content          string
@@ -178,10 +182,10 @@ func computeCoreBytesTx(ctx context.Context, tx store.Tx, aud nori.Audience, txS
 // Remember creates or updates (via optimistic CAS when ReplacesID is set) a
 // Core Memory entry with audience-safe visibility and actor provenance.
 func (s *Service) Remember(ctx context.Context, scope nori.Scope, audience nori.Audience, req RememberRequest) (nori.CoreMemory, error) {
-	return s.rememberInternal(ctx, scope, audience, req, true)
+	return s.rememberInternal(ctx, scope, audience, req, true, false)
 }
 
-func (s *Service) rememberInternal(ctx context.Context, scope nori.Scope, audience nori.Audience, req RememberRequest, clearTombstones bool) (nori.CoreMemory, error) {
+func (s *Service) rememberInternal(ctx context.Context, scope nori.Scope, audience nori.Audience, req RememberRequest, clearTombstones, suppressByTombstones bool) (nori.CoreMemory, error) {
 	if err := scope.Validate(); err != nil {
 		return nori.CoreMemory{}, err
 	}
@@ -214,6 +218,20 @@ func (s *Service) rememberInternal(ctx context.Context, scope nori.Scope, audien
 	var saved nori.CoreMemory
 
 	err = s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		if suppressByTombstones {
+			liveTombs, tErr := s.listMemoryTombstonesTx(ctx, tx, aud, txScope)
+			if tErr != nil {
+				return tErr
+			}
+			for _, tomb := range liveTombs {
+				if tombstoneAppliesToRecord(tomb, vis, scope.ActorID) &&
+					(MatchesTombstone(tomb, req.ReplacesID, req.SourceInputID, content, req.About) ||
+						(strings.TrimSpace(req.Quote) != "" && MatchesTombstone(tomb, "", req.SourceInputID, req.Quote, req.About))) {
+					return errTombstoned
+				}
+			}
+		}
+
 		existingRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindCoreMemory})
 		if err != nil {
 			return err
@@ -298,7 +316,7 @@ func (s *Service) rememberInternal(ctx context.Context, scope nori.Scope, audien
 				return err
 			}
 			if clearTombstones {
-				if err := s.clearMatchingTombstonesTx(ctx, tx, updated.Visibility, owner, updated.Content, updated.About); err != nil {
+				if err := s.clearMatchingTombstonesTx(ctx, tx, scope, updated.Visibility, owner, updated.Content, updated.About); err != nil {
 					return err
 				}
 			}
@@ -346,7 +364,7 @@ func (s *Service) rememberInternal(ctx context.Context, scope nori.Scope, audien
 			return err
 		}
 		if clearTombstones {
-			if err := s.clearMatchingTombstonesTx(ctx, tx, mem.Visibility, mem.SourceActorID, mem.Content, mem.About); err != nil {
+			if err := s.clearMatchingTombstonesTx(ctx, tx, scope, mem.Visibility, mem.SourceActorID, mem.Content, mem.About); err != nil {
 				return err
 			}
 		}
@@ -534,7 +552,7 @@ func (s *Service) UpdateCoreMemory(
 			return err
 		}
 		if content != "" {
-			if err := s.clearMatchingTombstonesTx(ctx, tx, updated.Visibility, owner, updated.Content, updated.About); err != nil {
+			if err := s.clearMatchingTombstonesTx(ctx, tx, scope, updated.Visibility, owner, updated.Content, updated.About); err != nil {
 				return err
 			}
 		}
@@ -789,6 +807,10 @@ func (s *Service) ListCoreMemories(ctx context.Context, scope nori.Scope, audien
 
 // AppendDailyLog persists an audience-scoped Layer 2 episodic memory entry.
 func (s *Service) AppendDailyLog(ctx context.Context, scope nori.Scope, audience nori.Audience, entry nori.DailyLogEntry) (nori.DailyLogEntry, error) {
+	return s.appendDailyLogInternal(ctx, scope, audience, entry, false)
+}
+
+func (s *Service) appendDailyLogInternal(ctx context.Context, scope nori.Scope, audience nori.Audience, entry nori.DailyLogEntry, suppressByTombstones bool) (nori.DailyLogEntry, error) {
 	if err := scope.Validate(); err != nil {
 		return nori.DailyLogEntry{}, err
 	}
@@ -855,6 +877,17 @@ func (s *Service) AppendDailyLog(ctx context.Context, scope nori.Scope, audience
 		return nori.DailyLogEntry{}, fmt.Errorf("memory: encode daily log: %w", err)
 	}
 	err = s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		if suppressByTombstones {
+			liveTombs, tErr := s.listMemoryTombstonesTx(ctx, tx, aud, txScope)
+			if tErr != nil {
+				return tErr
+			}
+			for _, tomb := range liveTombs {
+				if tombstoneAppliesToRecord(tomb, entry.Visibility, entry.SourceActorID) && MatchesDailyLogEntry(tomb, entry) {
+					return errTombstoned
+				}
+			}
+		}
 		stored, err := tx.PutRecord(ctx, store.Record{
 			NamespaceID:   scope.NamespaceID,
 			AgentID:       scope.AgentID,
@@ -1072,13 +1105,14 @@ func (s *Service) PromoteDailyLogEntry(
 		if aud == nori.AudienceShared && entry.Visibility != nori.VisibilityAgentShared {
 			return nori.ErrUnauthorized
 		}
-		if entry.Visibility == nori.VisibilityActorPrivate && !scope.IsAdmin && owner != scope.ActorID {
+		if entry.Visibility == nori.VisibilityActorPrivate && !scope.IsAdmin && (owner == "" || scope.ActorID == "" || owner != scope.ActorID) {
 			return nori.ErrUnauthorized
 		}
 		if req.ExpectedRevision > 0 && rec.Revision != req.ExpectedRevision {
 			return nori.ErrConflict
 		}
 
+		reauthored := strings.TrimSpace(req.Content) != ""
 		content := strings.TrimSpace(req.Content)
 		if content == "" {
 			content = strings.TrimSpace(entry.Content)
@@ -1096,6 +1130,21 @@ func (s *Service) PromoteDailyLogEntry(
 			vis = DefaultVisibility(aud)
 		}
 		sourceActor := owner
+		sourceInputID := entry.SourceInputID
+		quote := entry.Quote
+		if reauthored {
+			// Edited replacement wording must be attributed to the editing caller
+			// and detached from the original author's verbatim quote/input provenance.
+			quote = ""
+			sourceInputID = ""
+			if vis == nori.VisibilityAgentShared {
+				if scope.ActorID != "" {
+					sourceActor = scope.ActorID
+				} else if !scope.IsAdmin {
+					return nori.ErrUnauthorized
+				}
+			}
+		}
 		if sourceActor == "" {
 			sourceActor = scope.ActorID
 		}
@@ -1129,10 +1178,6 @@ func (s *Service) PromoteDailyLogEntry(
 		if section == "" {
 			section = strings.TrimSpace(entry.Section)
 		}
-		quote := entry.Quote
-		if strings.TrimSpace(req.Content) != "" {
-			quote = ""
-		}
 
 		id := s.newID("mem")
 		mem := nori.CoreMemory{
@@ -1145,7 +1190,7 @@ func (s *Service) PromoteDailyLogEntry(
 			Section:       section,
 			Content:       content,
 			Quote:         quote,
-			SourceInputID: entry.SourceInputID,
+			SourceInputID: sourceInputID,
 			Revision:      1,
 			Pinned:        req.Pinned,
 			CreatedAt:     now,
@@ -1169,7 +1214,7 @@ func (s *Service) PromoteDailyLogEntry(
 		if err != nil {
 			return err
 		}
-		if err := s.clearMatchingTombstonesTx(ctx, tx, vis, sourceActor, mem.Content, mem.About); err != nil {
+		if err := s.clearMatchingTombstonesTx(ctx, tx, scope, vis, sourceActor, mem.Content, mem.About); err != nil {
 			return err
 		}
 		mem.Revision = stored.Revision
@@ -1184,25 +1229,47 @@ func (s *Service) PromoteDailyLogEntry(
 	return saved, nil
 }
 
-func checkConversationOwnershipTx(ctx context.Context, tx store.Tx, scope nori.Scope, conversationID string) error {
+func checkConversationOwnershipTx(ctx context.Context, tx store.Tx, scope nori.Scope, conversationID string) (*nori.Conversation, error) {
 	convRec, err := tx.GetRecord(ctx, store.KindConversation, conversationID)
 	if errors.Is(err, nori.ErrNotFound) {
-		return nil
+		return nil, nil
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var conv nori.Conversation
 	if err := json.Unmarshal(convRec.Payload, &conv); err != nil {
-		return fmt.Errorf("memory: decode conversation %q: %w", conversationID, err)
+		return nil, fmt.Errorf("memory: decode conversation %q: %w", conversationID, err)
 	}
 	if conv.Audience == nori.AudiencePrivate {
 		if scope.Audience == nori.AudienceShared {
+			return nil, nori.ErrUnauthorized
+		}
+		if !scope.IsAdmin && (conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID) {
+			return nil, nori.ErrUnauthorized
+		}
+	}
+	return &conv, nil
+}
+
+// checkWorkingMemoryRecordOwnership enforces ownership on standalone Working
+// Memory records whose Conversation record does not exist, preventing cross-actor
+// or shared-audience access without explicit ownership.
+func checkWorkingMemoryRecordOwnership(scope nori.Scope, conv *nori.Conversation, wmRec store.Record) error {
+	if conv != nil {
+		return nil
+	}
+	if scope.Audience == nori.AudienceShared {
+		if wmRec.SourceActorID != "" {
 			return nori.ErrUnauthorized
 		}
-		if !scope.IsAdmin && conv.OwnerActorID != "" && scope.ActorID != "" && scope.ActorID != conv.OwnerActorID {
-			return nori.ErrUnauthorized
-		}
+		return nil
+	}
+	if scope.IsAdmin {
+		return nil
+	}
+	if scope.ActorID == "" || wmRec.SourceActorID == "" || wmRec.SourceActorID != scope.ActorID {
+		return nori.ErrUnauthorized
 	}
 	return nil
 }
@@ -1222,9 +1289,14 @@ func (s *Service) GetWorkingMemory(ctx context.Context, scope nori.Scope, conver
 	}
 
 	aud := scope.EffectiveAudience()
+	txScope := scope
+	if aud == nori.AudienceShared {
+		txScope.IsAdmin = false
+	}
 	var result *nori.WorkingMemory
-	err := s.store.WithTx(ctx, scope, func(tx store.Tx) error {
-		if err := checkConversationOwnershipTx(ctx, tx, scope, conversationID); err != nil {
+	err := s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		conv, err := checkConversationOwnershipTx(ctx, tx, txScope, conversationID)
+		if err != nil {
 			return err
 		}
 		rec, err := tx.GetRecord(ctx, store.KindWorkingMemory, conversationID)
@@ -1234,11 +1306,14 @@ func (s *Service) GetWorkingMemory(ctx context.Context, scope nori.Scope, conver
 		if err != nil {
 			return err
 		}
+		if err := checkWorkingMemoryRecordOwnership(txScope, conv, rec); err != nil {
+			return err
+		}
 		var wm nori.WorkingMemory
 		if err := json.Unmarshal(rec.Payload, &wm); err != nil {
 			return fmt.Errorf("memory: decode working memory %q: %w", conversationID, err)
 		}
-		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, scope)
+		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, txScope)
 		if err != nil {
 			return err
 		}
@@ -1260,6 +1335,10 @@ func (s *Service) GetWorkingMemory(ctx context.Context, scope nori.Scope, conver
 // SaveWorkingMemory persists Layer 3 Working Memory using optimistic revision CAS
 // when expectedRevision > 0, enforcing MaxWorkingMemoryBytes.
 func (s *Service) SaveWorkingMemory(ctx context.Context, scope nori.Scope, wm nori.WorkingMemory, expectedRevision int64) (nori.WorkingMemory, error) {
+	return s.saveWorkingMemoryInternal(ctx, scope, wm, expectedRevision, false)
+}
+
+func (s *Service) saveWorkingMemoryInternal(ctx context.Context, scope nori.Scope, wm nori.WorkingMemory, expectedRevision int64, scrubByTombstones bool) (nori.WorkingMemory, error) {
 	if err := scope.Validate(); err != nil {
 		return nori.WorkingMemory{}, err
 	}
@@ -1293,15 +1372,65 @@ func (s *Service) SaveWorkingMemory(ctx context.Context, scope nori.Scope, wm no
 	}
 
 	aud := scope.EffectiveAudience()
+	txScope := scope
+	if aud == nori.AudienceShared {
+		txScope.IsAdmin = false
+	}
 	var saved nori.WorkingMemory
-	err := s.store.WithTx(ctx, scope, func(tx store.Tx) error {
-		if err := checkConversationOwnershipTx(ctx, tx, scope, wm.ConversationID); err != nil {
-			return err
-		}
-		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, scope)
+	err := s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		conv, err := checkConversationOwnershipTx(ctx, tx, txScope, wm.ConversationID)
 		if err != nil {
 			return err
 		}
+		if conv == nil {
+			if existingRec, gErr := tx.GetRecord(ctx, store.KindWorkingMemory, wm.ConversationID); gErr == nil {
+				if err := checkWorkingMemoryRecordOwnership(txScope, nil, existingRec); err != nil {
+					return err
+				}
+			} else if !errors.Is(gErr, nori.ErrNotFound) {
+				return gErr
+			} else if !txScope.IsAdmin && aud == nori.AudiencePrivate && txScope.ActorID == "" {
+				return nori.ErrUnauthorized
+			}
+		}
+		if scrubByTombstones {
+			tombAud := aud
+			tombScope := txScope
+			if conv != nil && conv.Audience.Valid() {
+				tombAud = conv.Audience
+				tombScope.Audience = tombAud
+				if tombAud == nori.AudienceShared {
+					tombScope.IsAdmin = false
+				} else if conv.OwnerActorID != "" {
+					tombScope.ActorID = conv.OwnerActorID
+					tombScope.IsAdmin = false
+				}
+			}
+			liveTombs, tErr := s.listMemoryTombstonesTx(ctx, tx, tombAud, tombScope)
+			if tErr != nil {
+				return tErr
+			}
+			if len(liveTombs) > 0 {
+				applicable := make([]nori.MemoryTombstone, 0, len(liveTombs))
+				fakeWMRec := store.Record{Key: wm.ConversationID, SourceActorID: tombScope.ActorID}
+				for _, tomb := range liveTombs {
+					if tombstoneAppliesToWorkingMemory(tomb, fakeWMRec, conv) {
+						applicable = append(applicable, tomb)
+					}
+				}
+				if len(applicable) > 0 {
+					if scrubbed, changed := ScrubWorkingMemory(&wm, applicable); changed && scrubbed != nil {
+						wm = *scrubbed
+					}
+				}
+			}
+		}
+
+		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, txScope)
+		if err != nil {
+			return err
+		}
+		wm.ByteSize = WorkingMemoryBytes(wm)
 		wm.CoreBytes = coreBytes
 
 		payload, err := json.Marshal(wm)
@@ -1357,15 +1486,23 @@ func (s *Service) DismissWorkingMemoryItem(
 	}
 
 	aud := scope.EffectiveAudience()
+	txScope := scope
+	if aud == nori.AudienceShared {
+		txScope.IsAdmin = false
+	}
 	now := s.now()
 	var saved nori.WorkingMemory
 
-	err := s.store.WithTx(ctx, scope, func(tx store.Tx) error {
-		if err := checkConversationOwnershipTx(ctx, tx, scope, conversationID); err != nil {
+	err := s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		conv, err := checkConversationOwnershipTx(ctx, tx, txScope, conversationID)
+		if err != nil {
 			return err
 		}
 		rec, err := tx.GetRecord(ctx, store.KindWorkingMemory, conversationID)
 		if err != nil {
+			return err
+		}
+		if err := checkWorkingMemoryRecordOwnership(txScope, conv, rec); err != nil {
 			return err
 		}
 		if expectedRevision > 0 && rec.Revision != expectedRevision {
@@ -1391,7 +1528,7 @@ func (s *Service) DismissWorkingMemoryItem(
 		if !slices.Contains(wm.DismissedItemIDs, itemID) {
 			wm.DismissedItemIDs = append(wm.DismissedItemIDs, itemID)
 		}
-		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, scope)
+		coreBytes, err := computeCoreBytesTx(ctx, tx, aud, txScope)
 		if err != nil {
 			return err
 		}
@@ -1433,8 +1570,8 @@ func (s *Service) DismissWorkingMemoryItem(
 
 // PromoteWorkingMemoryItem atomically promotes itemID from Working Memory into
 // Layer 1 Core Memory and updates Working Memory (removing itemID and adding it
-// to DismissedItemIDs). Strictly prevents promoting items from a private
-// conversation into a shared audience.
+// to DismissedItemIDs). Strictly prevents promoting items from a private or
+// missing conversation into a shared audience.
 func (s *Service) PromoteWorkingMemoryItem(
 	ctx context.Context,
 	scope nori.Scope,
@@ -1477,23 +1614,22 @@ func (s *Service) PromoteWorkingMemoryItem(
 	)
 
 	err = s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
-		if err := checkConversationOwnershipTx(ctx, tx, txScope, conversationID); err != nil {
+		conv, err := checkConversationOwnershipTx(ctx, tx, txScope, conversationID)
+		if err != nil {
 			return err
 		}
-		// Never promote an item from a private conversation into agent_shared.
-		if convRec, cErr := tx.GetRecord(ctx, store.KindConversation, conversationID); cErr == nil {
-			var conv nori.Conversation
-			if uErr := json.Unmarshal(convRec.Payload, &conv); uErr == nil {
-				if conv.Audience == nori.AudiencePrivate && aud == nori.AudienceShared {
-					return nori.ErrUnauthorized
-				}
+		// Never promote an item from a private or missing conversation into agent_shared.
+		if aud == nori.AudienceShared {
+			if conv == nil || conv.Audience != nori.AudienceShared {
+				return nori.ErrUnauthorized
 			}
-		} else if !errors.Is(cErr, nori.ErrNotFound) {
-			return cErr
 		}
 
 		wmRec, err := tx.GetRecord(ctx, store.KindWorkingMemory, conversationID)
 		if err != nil {
+			return err
+		}
+		if err := checkWorkingMemoryRecordOwnership(txScope, conv, wmRec); err != nil {
 			return err
 		}
 		if req.ExpectedRevision > 0 && wmRec.Revision != req.ExpectedRevision {
@@ -1516,6 +1652,7 @@ func (s *Service) PromoteWorkingMemoryItem(
 		}
 		item := wm.Items[idx]
 
+		reauthored := strings.TrimSpace(req.Content) != ""
 		content := strings.TrimSpace(req.Content)
 		if content == "" {
 			content = strings.TrimSpace(item.Text)
@@ -1550,11 +1687,17 @@ func (s *Service) PromoteWorkingMemoryItem(
 			about = "the user"
 		}
 		sourceActor := scope.ActorID
-		if sourceActor == "" {
+		if sourceActor == "" && !reauthored {
 			sourceActor = item.SourceActorID
 		}
 		if vis == nori.VisibilityActorPrivate && sourceActor == "" {
 			return nori.ErrUnauthorized
+		}
+		quote := strings.TrimSpace(item.Quote)
+		sourceInputID := strings.TrimSpace(item.SourceInputID)
+		if reauthored {
+			quote = ""
+			sourceInputID = ""
 		}
 
 		coreID := s.newID("mem")
@@ -1567,8 +1710,8 @@ func (s *Service) PromoteWorkingMemoryItem(
 			About:         about,
 			Section:       strings.TrimSpace(req.Section),
 			Content:       content,
-			Quote:         strings.TrimSpace(item.Quote),
-			SourceInputID: strings.TrimSpace(item.SourceInputID),
+			Quote:         quote,
+			SourceInputID: sourceInputID,
 			Revision:      1,
 			Pinned:        req.Pinned,
 			CreatedAt:     now,
@@ -1592,7 +1735,7 @@ func (s *Service) PromoteWorkingMemoryItem(
 		if err != nil {
 			return err
 		}
-		if err := s.clearMatchingTombstonesTx(ctx, tx, vis, sourceActor, mem.Content, mem.About); err != nil {
+		if err := s.clearMatchingTombstonesTx(ctx, tx, scope, vis, sourceActor, mem.Content, mem.About); err != nil {
 			return err
 		}
 		mem.Revision = storedCore.Revision

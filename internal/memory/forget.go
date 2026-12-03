@@ -290,16 +290,12 @@ func memoryTextHash(s string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-func extractNormalizedPhrases(text string) []string {
-	trimmed := strings.TrimSpace(text)
-	if trimmed == "" {
-		return nil
-	}
+func extractNormalizedPhrases(texts ...string) []string {
 	seen := map[string]struct{}{}
 	var out []string
-	add := func(s string) {
+	add := func(s string, minLen int) {
 		norm := normalizeMemoryMatchText(s)
-		if len(norm) < 4 {
+		if len(norm) < minLen {
 			return
 		}
 		if _, dup := seen[norm]; dup {
@@ -308,15 +304,22 @@ func extractNormalizedPhrases(text string) []string {
 		seen[norm] = struct{}{}
 		out = append(out, norm)
 	}
-	add(trimmed)
 	seps := []string{"; ", ", and ", ", but ", " — ", " - "}
-	for _, line := range strings.Split(trimmed, "\n") {
-		for _, sent := range splitSentences(line) {
-			add(sent)
-			for _, sep := range seps {
-				if strings.Contains(sent, sep) {
-					for _, part := range strings.Split(sent, sep) {
-						add(part)
+	for _, raw := range texts {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		// Keep short full facts/quotes (>= 2 chars) so short memories like "Uses Go" match reliably.
+		add(trimmed, 2)
+		for _, line := range strings.Split(trimmed, "\n") {
+			for _, sent := range splitSentences(line) {
+				add(sent, 2)
+				for _, sep := range seps {
+					if strings.Contains(sent, sep) {
+						for _, part := range strings.Split(sent, sep) {
+							add(part, 4)
+						}
 					}
 				}
 			}
@@ -401,7 +404,7 @@ func NewMemoryTombstoneFromCore(m nori.CoreMemory, now time.Time) nori.MemoryTom
 		TextHash:       textHash,
 		Tokens:         tokens,
 		SpecificTokens: specific,
-		Phrases:        extractNormalizedPhrases(m.Content),
+		Phrases:        extractNormalizedPhrases(m.Content, m.Quote),
 		CreatedAt:      now.UTC(),
 	}
 }
@@ -435,7 +438,7 @@ func NewMemoryTombstoneFromLog(date string, e nori.DailyLogEntry, now time.Time)
 		TextHash:       textHash,
 		Tokens:         tokens,
 		SpecificTokens: specific,
-		Phrases:        extractNormalizedPhrases(e.Content),
+		Phrases:        extractNormalizedPhrases(e.Content, e.Quote),
 		CreatedAt:      now.UTC(),
 	}
 }
@@ -448,18 +451,22 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 			return true
 		}
 	}
-	if t.LogEntryID != "" && candID != "" && candID == t.LogEntryID {
-		return true
-	}
 	candText = strings.TrimSpace(candText)
 	if candText == "" {
 		return false
 	}
+	// Exact normalized hash and exact normalized phrase matches ALWAYS run before
+	// token/specific-token checks so short facts and verbatim source quotes match reliably.
 	if t.TextHash != "" && memoryTextHash(candText) == t.TextHash {
 		return true
 	}
-	if len(t.Tokens) == 0 {
-		return false
+	normCand := normalizeMemoryMatchText(candText)
+	if normCand != "" && len(t.Phrases) > 0 {
+		for _, phrase := range t.Phrases {
+			if len(phrase) >= 2 && normCand == phrase {
+				return true
+			}
+		}
 	}
 
 	candCombined := candText
@@ -480,8 +487,33 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 		return false
 	}
 
+	normCandSource := NormalizeSourceInputID(candSourceInputID)
+	sameSource := t.SourceInputID != "" && normCandSource != "" && t.SourceInputID == normCandSource
+
+	if matchesTokenSignature(t.Tokens, t.SpecificTokens, sameSource, candSet) {
+		return true
+	}
+
+	// Also match paraphrases of stored verbatim Quote / clause phrases without diluting
+	// Content's token coverage ratio.
+	for _, phrase := range t.Phrases {
+		if len(phrase) < 4 {
+			continue
+		}
+		pToks, pSpec := extractTombstoneTokens(phrase, t.About)
+		if matchesTokenSignature(pToks, pSpec, sameSource, candSet) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesTokenSignature(tokens, specific []string, sameSource bool, candSet map[string]struct{}) bool {
+	if len(tokens) == 0 || len(specific) == 0 {
+		return false
+	}
 	sharedAll := 0
-	for _, tok := range t.Tokens {
+	for _, tok := range tokens {
 		if _, ok := candSet[tok]; ok {
 			sharedAll++
 		}
@@ -491,7 +523,7 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 	}
 
 	sharedSpecific := 0
-	for _, tok := range t.SpecificTokens {
+	for _, tok := range specific {
 		if _, ok := candSet[tok]; ok {
 			sharedSpecific++
 		}
@@ -500,17 +532,6 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 		return false
 	}
 
-	if normCand := normalizeMemoryMatchText(candText); normCand != "" && len(t.Phrases) > 0 {
-		for _, phrase := range t.Phrases {
-			if len(phrase) >= 4 && normCand == phrase {
-				return true
-			}
-		}
-	}
-
-	normCandSource := NormalizeSourceInputID(candSourceInputID)
-	sameSource := t.SourceInputID != "" && normCandSource != "" && t.SourceInputID == normCandSource
-
 	if sameSource {
 		// Same source turn: require >= 2 shared tokens (with >= 1 specific), OR
 		// for very short 1-2 token facts require >= 1 specific token match.
@@ -518,7 +539,7 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 		if sharedAll >= 2 {
 			return true
 		}
-		if len(t.Tokens) <= 2 && sharedSpecific >= 1 {
+		if len(tokens) <= 2 && sharedSpecific >= 1 {
 			return true
 		}
 		return false
@@ -526,10 +547,10 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 
 	// Cross-turn or missing/ui source: apply stricter overlap thresholds to avoid
 	// false positives on unrelated facts that share only a single common word.
-	if len(t.Tokens) == 1 {
+	if len(tokens) == 1 {
 		return sharedSpecific == 1
 	}
-	if len(t.Tokens) == 2 && len(t.SpecificTokens) == 1 && sharedSpecific == 1 && isDistinctiveSingleTerm(t.SpecificTokens[0]) {
+	if len(tokens) == 2 && len(specific) == 1 && sharedSpecific == 1 && isDistinctiveSingleTerm(specific[0]) {
 		return true
 	}
 	if sharedAll < 2 {
@@ -545,13 +566,13 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 		}
 		candSpecificCount++
 	}
-	tombCoverage := float64(sharedAll) / float64(len(t.Tokens))
+	tombCoverage := float64(sharedAll) / float64(len(tokens))
 	candCoverage := float64(sharedAll) / float64(len(candSet))
 	if tombCoverage >= 0.45 || candCoverage >= 0.60 {
 		return true
 	}
-	if sharedSpecific >= 2 && len(t.SpecificTokens) > 0 && candSpecificCount > 0 {
-		tombSpecCov := float64(sharedSpecific) / float64(len(t.SpecificTokens))
+	if sharedSpecific >= 2 && len(specific) > 0 && candSpecificCount > 0 {
+		tombSpecCov := float64(sharedSpecific) / float64(len(specific))
 		candSpecCov := float64(sharedSpecific) / float64(candSpecificCount)
 		return tombSpecCov >= 0.45 || candSpecCov >= 0.60
 	}
@@ -559,8 +580,19 @@ func MatchesTombstone(t nori.MemoryTombstone, candID, candSourceInputID, candTex
 }
 
 // MatchesDailyLogEntry reports whether a Daily Log entry matches tombstone t.
+// Daily-log identity matching strictly requires BOTH LogDate AND LogEntryID so
+// forgetting an entry on one date never deletes a same-ID entry on another date.
 func MatchesDailyLogEntry(t nori.MemoryTombstone, e nori.DailyLogEntry) bool {
-	return MatchesTombstone(t, e.ID, e.SourceInputID, e.Content, e.About)
+	if t.LogDate != "" && t.LogEntryID != "" && e.Date == t.LogDate && e.ID == t.LogEntryID {
+		return true
+	}
+	if MatchesTombstone(t, e.ID, e.SourceInputID, e.Content, e.About) {
+		return true
+	}
+	if q := strings.TrimSpace(e.Quote); q != "" {
+		return MatchesTombstone(t, "", e.SourceInputID, q, e.About)
+	}
+	return false
 }
 
 // MatchesWorkingSummaryItem reports whether a Working Memory item matches tombstone t.
@@ -591,7 +623,7 @@ func MatchesAnyTombstone(tombstones []nori.MemoryTombstone, candID, candSourceIn
 // unrelated sentences and clauses intact.
 func ScrubForgottenSentences(text string, tombstones []nori.MemoryTombstone) string {
 	trimmed := strings.TrimSpace(text)
-	if trimmed == "" || len(tombstones) == 0 || !textSharesAnySpecificToken(trimmed, tombstones) {
+	if trimmed == "" || len(tombstones) == 0 || !textMayMatchAnyTombstone(trimmed, tombstones) {
 		return trimmed
 	}
 	lines := strings.Split(trimmed, "\n")
@@ -664,7 +696,7 @@ func RedactForgottenSpans(text, sourceInputID string, tombstones []nori.MemoryTo
 	if strings.TrimSpace(text) == "" || len(tombstones) == 0 {
 		return text, false
 	}
-	if !textSharesAnySpecificToken(text, tombstones) {
+	if !textMayMatchAnyTombstone(text, tombstones) {
 		return text, false
 	}
 
@@ -705,19 +737,115 @@ func RedactForgottenSpans(text, sourceInputID string, tombstones []nori.MemoryTo
 	return strings.Join(outLines, "\n"), true
 }
 
-func textSharesAnySpecificToken(text string, tombstones []nori.MemoryTombstone) bool {
-	toks := TokenizeMemoryEnglish(text)
-	if len(toks) == 0 {
-		return false
+// RedactForgottenJSON recursively redacts forgotten spans inside all string values
+// of a JSON document, returning the updated JSON bytes and whether any value changed.
+func RedactForgottenJSON(raw json.RawMessage, sourceInputID string, tombstones []nori.MemoryTombstone) (json.RawMessage, bool) {
+	if len(raw) == 0 || len(tombstones) == 0 {
+		return raw, false
 	}
+	var decoded any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		return raw, false
+	}
+	redacted, changed := redactJSONValue(decoded, sourceInputID, tombstones)
+	if !changed {
+		return raw, false
+	}
+	out, err := json.Marshal(redacted)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+// RedactForgottenTextOrJSON redacts structured JSON payloads in place when text is
+// a valid JSON object/array (preserving valid JSON structure for tool outputs) and
+// otherwise applies plain-text RedactForgottenSpans.
+func RedactForgottenTextOrJSON(text, sourceInputID string, tombstones []nori.MemoryTombstone) (string, bool) {
+	if strings.TrimSpace(text) == "" || len(tombstones) == 0 {
+		return text, false
+	}
+	trimmed := strings.TrimSpace(text)
+	if (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) && json.Valid([]byte(trimmed)) {
+		if redacted, changed := RedactForgottenJSON(json.RawMessage(trimmed), sourceInputID, tombstones); changed {
+			return string(redacted), true
+		}
+		return text, false
+	}
+	return RedactForgottenSpans(text, sourceInputID, tombstones)
+}
+
+func redactJSONValue(v any, sourceInputID string, tombstones []nori.MemoryTombstone) (any, bool) {
+	switch val := v.(type) {
+	case string:
+		redacted, changed := RedactForgottenSpans(val, sourceInputID, tombstones)
+		return redacted, changed
+	case []any:
+		anyChanged := false
+		out := make([]any, len(val))
+		for i, elem := range val {
+			r, ch := redactJSONValue(elem, sourceInputID, tombstones)
+			if ch {
+				anyChanged = true
+			}
+			out[i] = r
+		}
+		if !anyChanged {
+			return v, false
+		}
+		return out, true
+	case map[string]any:
+		anyChanged := false
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			r, ch := redactJSONValue(elem, sourceInputID, tombstones)
+			if ch {
+				anyChanged = true
+			}
+			out[k] = r
+		}
+		if !anyChanged {
+			return v, false
+		}
+		return out, true
+	default:
+		return v, false
+	}
+}
+
+func textMayMatchAnyTombstone(text string, tombstones []nori.MemoryTombstone) bool {
+	normText := normalizeMemoryMatchText(text)
+	textHash := memoryTextHash(text)
+	toks := TokenizeMemoryEnglish(text)
 	set := make(map[string]struct{}, len(toks))
 	for _, tok := range toks {
 		set[tok] = struct{}{}
 	}
 	for _, tomb := range tombstones {
+		// Exact hash check always runs before specific-token gating.
+		if tomb.TextHash != "" && textHash != "" && tomb.TextHash == textHash {
+			return true
+		}
+		// Never early-skip a short/generic-token tombstone that has no SpecificTokens.
+		if len(tomb.SpecificTokens) == 0 {
+			return true
+		}
 		for _, st := range tomb.SpecificTokens {
 			if _, ok := set[st]; ok {
 				return true
+			}
+		}
+		for _, phrase := range tomb.Phrases {
+			if len(phrase) >= 2 && normText != "" && strings.Contains(normText, phrase) {
+				return true
+			}
+			if len(phrase) >= 4 {
+				_, pSpec := extractTombstoneTokens(phrase, tomb.About)
+				for _, st := range pSpec {
+					if _, ok := set[st]; ok {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -1038,10 +1166,14 @@ func (s *Service) cascadeForgetTx(
 }
 
 // clearMatchingTombstonesTx removes matching forget tombstones in the same
-// visibility/actor partition when a user explicitly re-remembers or promotes a fact.
+// visibility/actor partition when an authorized caller explicitly re-remembers
+// or promotes a fact. For shared tombstones, only the original tombstone author
+// or an admin may clear it (another actor saving a related fact never undoes
+// the original author's Forget).
 func (s *Service) clearMatchingTombstonesTx(
 	ctx context.Context,
 	tx store.Tx,
+	scope nori.Scope,
 	vis nori.Visibility,
 	owner string,
 	content string,
@@ -1068,8 +1200,14 @@ func (s *Service) clearMatchingTombstonesTx(
 		if tomb.Visibility != vis {
 			continue
 		}
-		if vis == nori.VisibilityActorPrivate && tomb.SourceActorID != owner {
-			continue
+		if vis == nori.VisibilityActorPrivate {
+			if tomb.SourceActorID != owner {
+				continue
+			}
+		} else if !scope.IsAdmin {
+			if tomb.SourceActorID == "" || scope.ActorID == "" || tomb.SourceActorID != scope.ActorID {
+				continue
+			}
 		}
 		if MatchesTombstone(tomb, "", "", content, about) {
 			if err := tx.DeleteRecord(ctx, store.KindMemoryTombstone, rec.Key, rec.Revision); err != nil {
@@ -1078,6 +1216,43 @@ func (s *Service) clearMatchingTombstonesTx(
 		}
 	}
 	return nil
+}
+
+func (s *Service) listMemoryTombstonesTx(ctx context.Context, tx store.Tx, aud nori.Audience, txScope nori.Scope) ([]nori.MemoryTombstone, error) {
+	recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindMemoryTombstone})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]nori.MemoryTombstone, 0, len(recs))
+	for _, rec := range recs {
+		var tomb nori.MemoryTombstone
+		if err := json.Unmarshal(rec.Payload, &tomb); err != nil {
+			return nil, fmt.Errorf("memory: decode memory tombstone %q: %w", rec.Key, err)
+		}
+		if tomb.Visibility == "" {
+			tomb.Visibility = rec.Visibility
+		}
+		if tomb.SourceActorID == "" {
+			tomb.SourceActorID = rec.SourceActorID
+		}
+		if aud == nori.AudienceShared && tomb.Visibility != nori.VisibilityAgentShared {
+			continue
+		}
+		if aud == nori.AudiencePrivate && tomb.Visibility == nori.VisibilityActorPrivate && !txScope.IsAdmin && tomb.SourceActorID != txScope.ActorID {
+			continue
+		}
+		out = append(out, tomb)
+	}
+	slices.SortFunc(out, func(a, b nori.MemoryTombstone) int {
+		if !a.CreatedAt.Equal(b.CreatedAt) {
+			if a.CreatedAt.Before(b.CreatedAt) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	return out, nil
 }
 
 // ListMemoryTombstones returns audience-visible durable MemoryTombstone records
@@ -1099,43 +1274,12 @@ func (s *Service) ListMemoryTombstones(ctx context.Context, scope nori.Scope, au
 
 	var out []nori.MemoryTombstone
 	err = s.store.WithTx(ctx, txScope, func(tx store.Tx) error {
-		recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindMemoryTombstone})
-		if err != nil {
-			return err
-		}
-		out = make([]nori.MemoryTombstone, 0, len(recs))
-		for _, rec := range recs {
-			var tomb nori.MemoryTombstone
-			if err := json.Unmarshal(rec.Payload, &tomb); err != nil {
-				return fmt.Errorf("memory: decode memory tombstone %q: %w", rec.Key, err)
-			}
-			if tomb.Visibility == "" {
-				tomb.Visibility = rec.Visibility
-			}
-			if tomb.SourceActorID == "" {
-				tomb.SourceActorID = rec.SourceActorID
-			}
-			if aud == nori.AudienceShared && tomb.Visibility != nori.VisibilityAgentShared {
-				continue
-			}
-			if aud == nori.AudiencePrivate && tomb.Visibility == nori.VisibilityActorPrivate && !txScope.IsAdmin && tomb.SourceActorID != txScope.ActorID {
-				continue
-			}
-			out = append(out, tomb)
-		}
-		return nil
+		var txErr error
+		out, txErr = s.listMemoryTombstonesTx(ctx, tx, aud, txScope)
+		return txErr
 	})
 	if err != nil {
 		return nil, err
 	}
-	slices.SortFunc(out, func(a, b nori.MemoryTombstone) int {
-		if !a.CreatedAt.Equal(b.CreatedAt) {
-			if a.CreatedAt.Before(b.CreatedAt) {
-				return -1
-			}
-			return 1
-		}
-		return cmp.Compare(a.ID, b.ID)
-	})
 	return out, nil
 }

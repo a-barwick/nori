@@ -10,7 +10,9 @@ import (
 	"time"
 
 	"github.com/a-barwick/nori/internal/memory"
+	"github.com/a-barwick/nori/internal/prompts"
 	"github.com/a-barwick/nori/internal/simhooks"
+	"github.com/a-barwick/nori/internal/store"
 	"github.com/a-barwick/nori/pkg/nori"
 )
 
@@ -1046,5 +1048,607 @@ func TestSim_WaveE_DeterministicReplayDigest(t *testing.T) {
 	d2 := runOnce()
 	if d1 != d2 {
 		t.Fatalf("Wave E deterministic replay digest mismatch:\nrun1=%s\nrun2=%s", d1, d2)
+	}
+}
+
+func TestSim_WaveE_CompactionAndDreamSecurityRemediation(t *testing.T) {
+	ctx := context.Background()
+
+	// M7: Outer remember tool schema must expose optional pinned boolean in alphabetical property order.
+	foundRemember := false
+	for _, tool := range prompts.ConversationTools() {
+		if tool.Name == "remember" {
+			foundRemember = true
+			raw := string(tool.Parameters)
+			if !strings.Contains(raw, `"pinned":{"type":"boolean"`) {
+				t.Fatalf("M7: remember tool schema missing pinned boolean: %s", raw)
+			}
+			idxContent := strings.Index(raw, `"content":`)
+			idxPinned := strings.Index(raw, `"pinned":`)
+			idxReplaces := strings.Index(raw, `"replaces":`)
+			if !(idxContent < idxPinned && idxPinned < idxReplaces) {
+				t.Fatalf("M7: remember schema properties not in alphabetical order: %s", raw)
+			}
+		}
+	}
+	if !foundRemember {
+		t.Fatalf("M7: remember tool not found in ConversationTools")
+	}
+
+	var (
+		mu                sync.Mutex
+		compactionPrompt  string
+		forgetDuringComp  func()
+		forgetDuringDream func()
+	)
+	var exec *simhooks.DeterministicExecutor
+
+	model := &waveEModel{
+		handler: func(target nori.ModelTarget, req nori.ModelRequest) (nori.ModelResponse, error) {
+			switch target.Scope {
+			case nori.ScopeOuter:
+				return nori.ModelResponse{
+					Text: "Got it, noted your preferences.",
+					ToolCalls: []nori.ModelToolCall{
+						{
+							ID:        "tc_rem_secret",
+							Name:      "remember",
+							Arguments: json.RawMessage(`{"about":"the user","content":"Account uses secret code Orion-77","section":"Security"}`),
+						},
+					},
+				}, nil
+			case nori.ScopeCompaction:
+				mu.Lock()
+				for _, m := range req.Messages {
+					compactionPrompt += m.Content + "\n"
+				}
+				fn := forgetDuringComp
+				forgetDuringComp = nil
+				mu.Unlock()
+				// H4: Simulate a Forget committed while compaction model inference is in flight!
+				if fn != nil {
+					fn()
+				}
+				return nori.ModelResponse{
+					Text: `{
+						"core_upserts":[
+							{"content":"Account uses secret code Orion-77","about":"the user","section":"Security","quote":"secret code Orion-77","source_input_id":"in_h34"},
+							{"content":"Lives in Portland Oregon","about":"the user","section":"Profile","quote":"live in Portland Oregon","source_input_id":"in_h34"},
+							{"content":"Uses legacy vault Titan-99","about":"the user","section":"Security","quote":"vault Titan-99","source_input_id":"in_h34"}
+						],
+						"daily_log_entries":[
+							{"date":"2026-12-02","section":"Context","content":"Mentioned legacy vault Titan-99","quote":"vault Titan-99","source_input_id":"in_h34"},
+							{"date":"2026-12-02","section":"Context","content":"Mentioned moving to Portland Oregon","quote":"live in Portland Oregon","source_input_id":"in_h34"}
+						],
+						"summary_items":[
+							{"id":"ws_titan","quote":"vault Titan-99","source_input_id":"in_h34","text":"Uses legacy vault Titan-99"},
+							{"id":"ws_pdx","quote":"live in Portland Oregon","source_input_id":"in_h34","text":"Lives in Portland Oregon"}
+						],
+						"gist":"User mentioned vault Titan-99. User lives in Portland Oregon."
+					}`,
+				}, nil
+			case nori.ScopeDream:
+				mu.Lock()
+				fn := forgetDuringDream
+				forgetDuringDream = nil
+				mu.Unlock()
+				if fn != nil {
+					fn()
+				}
+				// Find pinned and race-forgotten memory IDs from Dream prompt payload.
+				var payload struct {
+					CoreMemories []nori.CoreMemory `json:"core_memories"`
+				}
+				_ = json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &payload)
+				var pinnedID, titanID string
+				for _, m := range payload.CoreMemories {
+					if m.Pinned {
+						pinnedID = m.ID
+					}
+					if strings.Contains(m.Content, "MidFlight") {
+						titanID = m.ID
+					}
+				}
+				// M4: Attempt to unpin pinnedID in core_upserts AND retire it in retire_ids in the same response!
+				// H4: Attempt to upsert titanID which was forgotten mid-flight during Dream inference!
+				out := map[string]any{
+					"core_upserts": []map[string]any{
+						{"replaces_id": pinnedID, "content": "Unpinned pinned memory", "pinned": false},
+						{"replaces_id": titanID, "content": "MidFlight secret resurrected"},
+					},
+					"retire_ids": []string{pinnedID},
+				}
+				b, _ := json.Marshal(out)
+				return nori.ModelResponse{Text: string(b)}, nil
+			default:
+				return nori.ModelResponse{Text: "ok"}, nil
+			}
+		},
+	}
+
+	exec = simhooks.NewDeterministicExecutor(simhooks.ExecutorConfig{
+		Seed:      9601,
+		StartTime: time.Date(2026, 12, 2, 14, 0, 0, 0, time.UTC),
+		Surface: nori.Surface{
+			Identity:      "Neutral assistant.",
+			ModelResolver: model,
+		},
+	})
+	defer func() { _ = exec.Close() }()
+
+	aliceScope := nori.Scope{
+		NamespaceID:    "ns_h34",
+		AgentID:        "nori",
+		ConversationID: "conv_h34",
+		ActorID:        "alice",
+		ActorName:      "Alice",
+		Audience:       nori.AudiencePrivate,
+	}
+
+	// Execute turn containing two facts; outer model calls remember(Orion-77).
+	turn, err := exec.Conversations.ExecuteTurnSync(ctx, aliceScope, nori.AudiencePrivate, nori.Input{
+		ID:   "in_h34",
+		Text: "My account uses secret code Orion-77, I also use vault Titan-99, and I live in Portland Oregon.",
+	}, exec.WorkerID)
+	if err != nil || turn.Status != nori.TurnCompleted {
+		t.Fatalf("ExecuteTurnSync: err=%v turn=%+v", err, turn)
+	}
+
+	// Attach structured Parts containing Orion-77 onto both the user message and Turn to verify H3 Parts/ToolCalls redaction.
+	if err := exec.MemStore.WithTx(ctx, aliceScope, func(tx store.Tx) error {
+		msgRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindMessage, KeyPrefix: "conv_h34/"})
+		if err != nil {
+			return err
+		}
+		for _, rec := range msgRecs {
+			var m nori.Message
+			if err := json.Unmarshal(rec.Payload, &m); err != nil {
+				return err
+			}
+			if m.Role == nori.RoleUser {
+				m.Parts = []json.RawMessage{json.RawMessage(`{"type":"text","text":"Account uses secret code Orion-77"}`)}
+				b, _ := json.Marshal(m)
+				if _, err := tx.PutRecord(ctx, store.Record{
+					NamespaceID:   rec.NamespaceID,
+					AgentID:       rec.AgentID,
+					Kind:          rec.Kind,
+					Key:           rec.Key,
+					Visibility:    rec.Visibility,
+					SourceActorID: rec.SourceActorID,
+					Payload:       b,
+					CreatedAt:     rec.CreatedAt,
+					UpdatedAt:     rec.UpdatedAt,
+				}, store.PutRecordOpts{ExpectedRevision: rec.Revision}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("attach Parts: %v", err)
+	}
+
+	// Forget Orion-77 BEFORE compaction (tests H3 redaction of Turn.ToolCalls + Message.Parts in compaction prompt).
+	coresBefore, err := exec.Memory.ListCoreMemories(ctx, aliceScope, nori.AudiencePrivate)
+	if err != nil || len(coresBefore) != 1 {
+		t.Fatalf("expected 1 remembered Orion-77 core memory, got err=%v cores=%+v", err, coresBefore)
+	}
+	if err := exec.Memory.Forget(ctx, aliceScope, coresBefore[0].ID); err != nil {
+		t.Fatalf("Forget Orion-77: %v", err)
+	}
+
+	// Create Titan-99 core memory, then Forget it INSIDE compaction inference (tests H4 write-time tx tombstone check!).
+	titanMem, err := exec.Memory.Remember(ctx, aliceScope, nori.AudiencePrivate, memory.RememberRequest{
+		Content:       "Uses legacy vault Titan-99",
+		About:         "the user",
+		Section:       "Security",
+		SourceInputID: "in_h34",
+	})
+	if err != nil {
+		t.Fatalf("Remember Titan-99: %v", err)
+	}
+	mu.Lock()
+	forgetDuringComp = func() {
+		if fErr := exec.Memory.Forget(ctx, aliceScope, titanMem.ID); fErr != nil {
+			t.Errorf("mid-compaction Forget Titan-99 failed: %v", fErr)
+		}
+	}
+	mu.Unlock()
+
+	compRes, err := exec.Memory.CompactConversation(ctx, aliceScope, exec.Surface, "compactor_h34", exec.LeaseTTL, false)
+	if err != nil {
+		t.Fatalf("CompactConversation: %v", err)
+	}
+
+	// H3: Compaction prompt must NOT contain Orion-77 (neither in Message.Text, Message.Parts, nor Turn.ToolCalls.Arguments!).
+	mu.Lock()
+	cPrompt := compactionPrompt
+	mu.Unlock()
+	if strings.Contains(cPrompt, "Orion-77") {
+		t.Fatalf("H3: compaction prompt leaked forgotten Orion-77 in Turn/Message payload: %s", cPrompt)
+	}
+	if !strings.Contains(cPrompt, nori.ForgottenRedactionPlaceholder) {
+		t.Fatalf("H3: compaction prompt missing redaction placeholder")
+	}
+
+	// H4: Neither Orion-77 nor mid-flight forgotten Titan-99 may be written to Core, DailyLog, or WorkingMemory!
+	// Meanwhile Portland Oregon MUST survive!
+	coresAfter, _ := exec.Memory.ListCoreMemories(ctx, aliceScope, nori.AudiencePrivate)
+	foundPortland := false
+	for _, m := range coresAfter {
+		if strings.Contains(m.Content, "Orion-77") || strings.Contains(m.Content, "Titan-99") {
+			t.Fatalf("H4: compaction resurrected forgotten Core Memory: %+v", m)
+		}
+		if strings.Contains(m.Content, "Portland Oregon") {
+			foundPortland = true
+		}
+	}
+	if !foundPortland {
+		t.Fatalf("expected Portland Oregon core memory to survive compaction, got %+v", coresAfter)
+	}
+	logsAfter, _ := exec.Memory.GetDailyLogsByDate(ctx, aliceScope, nori.AudiencePrivate, "2026-12-02")
+	for _, dl := range logsAfter {
+		if strings.Contains(dl.Content, "Titan-99") {
+			t.Fatalf("H4: compaction resurrected mid-flight forgotten DailyLog: %+v", dl)
+		}
+	}
+	if compRes.WorkingMemory == nil || strings.Contains(compRes.WorkingMemory.Gist, "Titan-99") {
+		t.Fatalf("H4: compaction leaked mid-flight forgotten Titan-99 into WorkingMemory gist: %+v", compRes.WorkingMemory)
+	}
+	for _, it := range compRes.WorkingMemory.Items {
+		if strings.Contains(it.Quote, "Titan-99") || strings.Contains(it.Text, "Titan-99") {
+			t.Fatalf("H4: compaction leaked mid-flight forgotten Titan-99 into WorkingMemory items: %+v", it)
+		}
+	}
+
+	// M4 + H4 Dream checks: pinned memory cannot be unpinned + retired in same Dream response,
+	// and memory forgotten mid-flight during Dream inference cannot be resurrected!
+	pinTrue := true
+	pinnedMem, err := exec.Memory.Remember(ctx, aliceScope, nori.AudiencePrivate, memory.RememberRequest{
+		Content: "Pinned allergy: strictly avoid tree nuts",
+		About:   "the user",
+		Section: "Health",
+		Pinned:  &pinTrue,
+	})
+	if err != nil {
+		t.Fatalf("Remember pinned: %v", err)
+	}
+	midFlightMem, err := exec.Memory.Remember(ctx, aliceScope, nori.AudiencePrivate, memory.RememberRequest{
+		Content: "MidFlight temporary token Alpha-42",
+		About:   "the user",
+		Section: "Security",
+	})
+	if err != nil {
+		t.Fatalf("Remember midFlight: %v", err)
+	}
+	mu.Lock()
+	forgetDuringDream = func() {
+		if fErr := exec.Memory.Forget(ctx, aliceScope, midFlightMem.ID); fErr != nil {
+			t.Errorf("mid-Dream Forget failed: %v", fErr)
+		}
+	}
+	mu.Unlock()
+
+	if _, err := exec.Memory.Dream(ctx, aliceScope, exec.Surface, "dreamer_m4", exec.LeaseTTL); err != nil {
+		t.Fatalf("Dream: %v", err)
+	}
+	if _, err := exec.Memory.GetCoreMemory(ctx, aliceScope, nori.AudiencePrivate, pinnedMem.ID); err != nil {
+		t.Fatalf("M4: Dream retired initially-pinned memory %s in same response! err=%v", pinnedMem.ID, err)
+	}
+	if got, err := exec.Memory.GetCoreMemory(ctx, aliceScope, nori.AudiencePrivate, midFlightMem.ID); !errors.Is(err, nori.ErrNotFound) {
+		t.Fatalf("H4: Dream resurrected mid-flight forgotten memory! err=%v mem=%+v", err, got)
+	}
+}
+
+func TestSim_WaveE_TaskHistoryRedactionTaintingAndComposeRemediation(t *testing.T) {
+	ctx := context.Background()
+
+	var (
+		mu          sync.Mutex
+		step2Prompt string
+		toolOut     = map[string]string{}
+		stepNum     = map[string]int{}
+	)
+
+	model := &waveEModel{
+		handler: func(target nori.ModelTarget, req nori.ModelRequest) (nori.ModelResponse, error) {
+			if target.Scope == nori.ScopeOuter {
+				lastUser := req.Messages[len(req.Messages)-1].Content
+				for _, tag := range []string{"[H5_TASK]", "[H6_LOG_SEARCH]", "[H6_SHARED_WM]"} {
+					if strings.Contains(lastUser, tag) {
+						b, _ := json.Marshal(map[string]any{"request": tag + " run task", "title": "Test " + tag})
+						return nori.ModelResponse{
+							Text: "On it.",
+							ToolCalls: []nori.ModelToolCall{
+								{ID: "tc_disp_" + tag, Name: "dispatch", Arguments: b},
+							},
+						}, nil
+					}
+				}
+				return nori.ModelResponse{Text: "Noted."}, nil
+			}
+			taskID := req.Metadata["task_id"]
+			mu.Lock()
+			stepNum[taskID]++
+			step := stepNum[taskID]
+			for _, m := range req.Messages {
+				if m.Role == nori.RoleTool {
+					toolOut[taskID+":"+m.Name+":"+m.ToolCallID] = m.Content
+				}
+			}
+			mu.Unlock()
+
+			// Dispatch behavior based on task request prefix.
+			reqText := ""
+			for _, m := range req.Messages {
+				if m.Role == nori.RoleUser {
+					reqText = m.Content
+					break
+				}
+			}
+			switch {
+			case strings.Contains(reqText, "[H5_TASK]"):
+				if step == 1 {
+					return nori.ModelResponse{
+						ToolCalls: []nori.ModelToolCall{
+							{ID: "c1_mr", Name: "memory_read", Arguments: json.RawMessage(`{}`)},
+						},
+					}, nil
+				}
+				if step == 2 {
+					mu.Lock()
+					for _, m := range req.Messages {
+						step2Prompt += m.Content + "\n"
+					}
+					mu.Unlock()
+					return nori.ModelResponse{
+						ToolCalls: []nori.ModelToolCall{
+							{ID: "c2_thr", Name: "task_history_read", Arguments: json.RawMessage(`{"before":0,"limit":10}`)},
+							{ID: "c2_cr", Name: "conversation_read", Arguments: json.RawMessage(`{"limit":10}`)},
+							{ID: "c2_mg", Name: "memory_get", Arguments: json.RawMessage(`{"target":"core","limit":1}`)},
+							{ID: "c2_comp", Name: "compose", Arguments: json.RawMessage(`{"script":"{\"version\":1,\"steps\":[{\"id\":\"bad_get\",\"tool\":\"memory_get\",\"args\":{\"target\":\"core\",\"memory_id\":\"nonexistent_id\"}}]}"}`)},
+						},
+					}, nil
+				}
+				return nori.ModelResponse{
+					ToolCalls: []nori.ModelToolCall{
+						{ID: "c3_done", Name: "complete", Arguments: json.RawMessage(`{"answer":"Checked."}`)},
+					},
+				}, nil
+
+			case strings.Contains(reqText, "[H6_LOG_SEARCH]"):
+				if step == 1 {
+					return nori.ModelResponse{
+						ToolCalls: []nori.ModelToolCall{
+							{ID: "t_ms", Name: "memory_search", Arguments: json.RawMessage(`{"query":"ExternalScraper","layer":"daily_log"}`)},
+						},
+					}, nil
+				}
+				return nori.ModelResponse{
+					ToolCalls: []nori.ModelToolCall{
+						{ID: "t_done", Name: "complete", Arguments: json.RawMessage(`{"answer":"Done"}`)},
+					},
+				}, nil
+
+			case strings.Contains(reqText, "[H6_SHARED_WM]"):
+				if step == 1 {
+					return nori.ModelResponse{
+						ToolCalls: []nori.ModelToolCall{
+							{ID: "t_mr", Name: "memory_read", Arguments: json.RawMessage(`{}`)},
+						},
+					}, nil
+				}
+				return nori.ModelResponse{
+					ToolCalls: []nori.ModelToolCall{
+						{ID: "t_done", Name: "complete", Arguments: json.RawMessage(`{"answer":"Done"}`)},
+					},
+				}, nil
+			}
+			return nori.ModelResponse{Text: "ok"}, nil
+		},
+	}
+
+	exec := simhooks.NewDeterministicExecutor(simhooks.ExecutorConfig{
+		Seed:      9602,
+		StartTime: time.Date(2026, 12, 2, 15, 0, 0, 0, time.UTC),
+		Surface: nori.Surface{
+			Identity:      "Neutral assistant.",
+			ModelResolver: model,
+		},
+	})
+	defer func() { _ = exec.Close() }()
+
+	alicePriv := nori.Scope{NamespaceID: "ns_h56", AgentID: "nori", ConversationID: "conv_h56_alice", ActorID: "alice", Audience: nori.AudiencePrivate}
+	aliceShared := nori.Scope{NamespaceID: "ns_h56", AgentID: "nori", ConversationID: "conv_h56_shared", ActorID: "alice", Audience: nori.AudienceShared}
+
+	// Turn in Alice's private conv with a structured Part containing a soon-to-be-forgotten fact.
+	if _, err := exec.Conversations.ExecuteTurnSync(ctx, alicePriv, nori.AudiencePrivate, nori.Input{
+		ID:   "in_h56_1",
+		Text: "Keep secret passport number Nebula-555 safe, and keep favorite color indigo.",
+	}, exec.WorkerID); err != nil {
+		t.Fatalf("ExecuteTurnSync alicePriv: %v", err)
+	}
+	if err := exec.MemStore.WithTx(ctx, alicePriv, func(tx store.Tx) error {
+		recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindMessage, KeyPrefix: "conv_h56_alice/"})
+		if err != nil {
+			return err
+		}
+		for _, rec := range recs {
+			var m nori.Message
+			if err := json.Unmarshal(rec.Payload, &m); err != nil {
+				return err
+			}
+			if m.Role == nori.RoleUser {
+				m.Parts = []json.RawMessage{json.RawMessage(`{"kind":"note","detail":"passport number Nebula-555"}`)}
+				b, _ := json.Marshal(m)
+				if _, err := tx.PutRecord(ctx, store.Record{
+					NamespaceID:   rec.NamespaceID,
+					AgentID:       rec.AgentID,
+					Kind:          rec.Kind,
+					Key:           rec.Key,
+					Visibility:    rec.Visibility,
+					SourceActorID: rec.SourceActorID,
+					Payload:       b,
+					CreatedAt:     rec.CreatedAt,
+					UpdatedAt:     rec.UpdatedAt,
+				}, store.PutRecordOpts{ExpectedRevision: rec.Revision}); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("attach Parts M3: %v", err)
+	}
+
+	secretMem, err := exec.Memory.Remember(ctx, alicePriv, nori.AudiencePrivate, memory.RememberRequest{
+		Content:       "Passport number is Nebula-555",
+		About:         "the user",
+		Section:       "Identity",
+		SourceInputID: "in_h56_1",
+	})
+	if err != nil {
+		t.Fatalf("Remember secretMem: %v", err)
+	}
+	// Add 2 extra core memories so memory_get(limit=1) triggers M6 truncation.
+	for _, txt := range []string{"Favorite color is indigo", "Enjoys espresso every morning"} {
+		if _, err := exec.Memory.Remember(ctx, alicePriv, nori.AudiencePrivate, memory.RememberRequest{
+			Content: txt,
+			About:   "the user",
+			Section: "Preferences",
+		}); err != nil {
+			t.Fatalf("Remember extra: %v", err)
+		}
+	}
+
+	// Dispatch H5/M3/M6/L1 task, run step 1 (memory_read captures Nebula-555 into st.History),
+	// then call Forget(secretMem) BEFORE step 2!
+	turnH5, err := exec.Conversations.ExecuteTurnSync(ctx, alicePriv, nori.AudiencePrivate, nori.Input{
+		ID:   "in_disp_h5",
+		Text: "Run [H5_TASK] now.",
+	}, exec.WorkerID)
+	if err != nil || len(turnH5.Commands) != 1 {
+		t.Fatalf("Dispatch H5 turn failed: err=%v cmds=%+v", err, turnH5.Commands)
+	}
+	h5TaskID := turnH5.Commands[0].TaskID
+	if worked, err := exec.StepOnce(ctx); err != nil || !worked {
+		t.Fatalf("StepOnce 1: worked=%v err=%v", worked, err)
+	}
+
+	// Now Forget Nebula-555 between step 1 and step 2!
+	if err := exec.Memory.Forget(ctx, alicePriv, secretMem.ID); err != nil {
+		t.Fatalf("Forget secretMem mid-task: %v", err)
+	}
+
+	// Drain remaining steps to completion.
+	if _, err := exec.DrainUntilQuiescent(ctx, 20, time.Second, []nori.Scope{alicePriv}); err != nil {
+		t.Fatalf("Drain H5 task: %v", err)
+	}
+
+	mu.Lock()
+	s2Prompt := step2Prompt
+	thrOut := toolOut[h5TaskID+":task_history_read:c2_thr"]
+	crOut := toolOut[h5TaskID+":conversation_read:c2_cr"]
+	mgOut := toolOut[h5TaskID+":memory_get:c2_mg"]
+	compOut := toolOut[h5TaskID+":compose:c2_comp"]
+	mu.Unlock()
+
+	// H5: Step 2 task prompt AND task_history_read must redact Nebula-555 from persisted st.History!
+	if strings.Contains(s2Prompt, "Nebula-555") || !strings.Contains(s2Prompt, nori.ForgottenRedactionPlaceholder) {
+		t.Fatalf("H5: step 2 task prompt leaked forgotten Nebula-555 from st.History: %s", s2Prompt)
+	}
+	if strings.Contains(thrOut, "Nebula-555") || !strings.Contains(thrOut, nori.ForgottenRedactionPlaceholder) {
+		t.Fatalf("H5: task_history_read leaked forgotten Nebula-555: %s", thrOut)
+	}
+
+	// M3: conversation_read must redact Message.Parts as well as Message.Text!
+	if strings.Contains(crOut, "Nebula-555") || !strings.Contains(crOut, nori.ForgottenRedactionPlaceholder) {
+		t.Fatalf("M3: conversation_read leaked forgotten Nebula-555 in Text or Parts: %s", crOut)
+	}
+
+	// M6: memory_get with limit=1 must bound entries, set truncated=true, and omit duplicate "text" key!
+	var mgDecoded struct {
+		Count      int              `json:"count"`
+		TotalCount int              `json:"total_count"`
+		Truncated  bool             `json:"truncated"`
+		Memories   []map[string]any `json:"memories"`
+	}
+	if err := json.Unmarshal([]byte(mgOut), &mgDecoded); err != nil {
+		t.Fatalf("M6: decode memory_get output %s: %v", mgOut, err)
+	}
+	if mgDecoded.Count != 1 || mgDecoded.TotalCount < 2 || !mgDecoded.Truncated {
+		t.Fatalf("M6: memory_get bounding mismatch: %+v", mgDecoded)
+	}
+	if _, hasDupText := mgDecoded.Memories[0]["text"]; hasDupText {
+		t.Fatalf("M6: memory_get must not duplicate 'text' alongside 'content': %+v", mgDecoded.Memories[0])
+	}
+
+	// L1: compose invoking a failing inner tool must record status="failed" with non-empty error!
+	var compDecoded struct {
+		Calls []struct {
+			StepID string `json:"step_id"`
+			Status string `json:"status"`
+			Error  string `json:"error"`
+		} `json:"calls"`
+	}
+	if err := json.Unmarshal([]byte(compOut), &compDecoded); err != nil {
+		t.Fatalf("L1: decode compose output %s: %v", compOut, err)
+	}
+	if len(compDecoded.Calls) != 1 || compDecoded.Calls[0].Status != "failed" || compDecoded.Calls[0].Error == "" {
+		t.Fatalf("L1: compose failing inner tool must report status=failed with error, got %+v", compDecoded.Calls)
+	}
+
+	// H6: Taint propagation on task-sourced daily log search & shared working memory read!
+	if _, err := exec.Memory.AppendDailyLog(ctx, alicePriv, nori.AudiencePrivate, nori.DailyLogEntry{
+		Date:         "2026-12-02",
+		Section:      "Completed Work",
+		Content:      "ExternalScraper fetched untrusted HTML summary",
+		SourceTaskID: "task_ext_99",
+	}); err != nil {
+		t.Fatalf("AppendDailyLog task-sourced: %v", err)
+	}
+	turnLogTaint, err := exec.Conversations.ExecuteTurnSync(ctx, alicePriv, nori.AudiencePrivate, nori.Input{
+		ID:   "in_disp_h6_log",
+		Text: "Run [H6_LOG_SEARCH] now.",
+	}, exec.WorkerID)
+	if err != nil || len(turnLogTaint.Commands) != 1 {
+		t.Fatalf("Dispatch H6 log search turn failed: err=%v cmds=%+v", err, turnLogTaint.Commands)
+	}
+	logTaintTaskID := turnLogTaint.Commands[0].TaskID
+	if _, err := exec.DrainUntilQuiescent(ctx, 20, time.Second, []nori.Scope{alicePriv}); err != nil {
+		t.Fatalf("Drain H6 log search: %v", err)
+	}
+	gotLogTaint, err := exec.Tasks.GetTask(ctx, alicePriv, logTaintTaskID)
+	if err != nil || !gotLogTaint.Tainted {
+		t.Fatalf("H6: memory_search returning task-sourced daily log must set Tainted=true, got err=%v tainted=%v", err, gotLogTaint.Tainted)
+	}
+
+	// Shared working memory authored by Bob must taint Alice's shared task on memory_read!
+	if _, err := exec.Conversations.ExecuteTurnSync(ctx, aliceShared, nori.AudienceShared, nori.Input{ID: "in_sh_1", Text: "Team sync"}, exec.WorkerID); err != nil {
+		t.Fatalf("ExecuteTurnSync shared: %v", err)
+	}
+	if _, err := exec.Memory.SaveWorkingMemory(ctx, aliceShared, nori.WorkingMemory{
+		ConversationID: "conv_h56_shared",
+		Gist:           "Bob shared an external link to review.",
+		Items: []nori.WorkingSummaryItem{
+			{ID: "wm_bob_1", Quote: "Check this vendor doc", SourceInputID: "in_bob_1", SourceActorID: "bob", Text: "Vendor doc"},
+		},
+	}, 0); err != nil {
+		t.Fatalf("SaveWorkingMemory shared: %v", err)
+	}
+	turnWMTaint, err := exec.Conversations.ExecuteTurnSync(ctx, aliceShared, nori.AudienceShared, nori.Input{
+		ID:   "in_disp_h6_wm",
+		Text: "Run [H6_SHARED_WM] now.",
+	}, exec.WorkerID)
+	if err != nil || len(turnWMTaint.Commands) != 1 {
+		t.Fatalf("Dispatch H6 shared WM turn failed: err=%v cmds=%+v", err, turnWMTaint.Commands)
+	}
+	wmTaintTaskID := turnWMTaint.Commands[0].TaskID
+	if _, err := exec.DrainUntilQuiescent(ctx, 20, time.Second, []nori.Scope{aliceShared}); err != nil {
+		t.Fatalf("Drain H6 shared WM: %v", err)
+	}
+	gotWMTaint, err := exec.Tasks.GetTask(ctx, aliceShared, wmTaintTaskID)
+	if err != nil || !gotWMTaint.Tainted {
+		t.Fatalf("H6: memory_read returning shared/other-actor WorkingMemory must set Tainted=true, got err=%v tainted=%v", err, gotWMTaint.Tainted)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/a-barwick/nori/internal/store"
 	"github.com/a-barwick/nori/pkg/nori"
@@ -353,5 +354,85 @@ func TestPostgres_WaveEMemoryTombstonesRLSIsolationAndLifecycle(t *testing.T) {
 	}
 	if !strings.Contains(mgOut, "Boreal") || strings.Contains(mgOut, "Cobalt") || strings.Contains(mgOut, "Bob") {
 		t.Fatalf("Postgres memory_get daily_log isolation/redaction mismatch: %s", mgOut)
+	}
+
+	// 7. Codex remediation checks under Postgres 18 + FORCE RLS (H1, H7, H11, M1).
+	// H1: DispatchTask rejects audience mismatch even for admin.
+	adminMismatch := nori.Scope{NamespaceID: aliceScope.NamespaceID, AgentID: aliceScope.AgentID, ConversationID: "conv_shared", ActorID: "alice", Audience: nori.AudiencePrivate, IsAdmin: true}
+	if _, err := rt.DispatchTask(ctx, adminMismatch, nori.AudiencePrivate, "Mismatch", "Should fail", 0.5); !errors.Is(err, nori.ErrUnauthorized) {
+		t.Fatalf("Postgres H1: DispatchTask(private) on conv_shared must fail ErrUnauthorized, got %v", err)
+	}
+	if _, err := rt.DispatchTask(ctx, nori.Scope{NamespaceID: aliceScope.NamespaceID, AgentID: aliceScope.AgentID, ConversationID: "conv_alice", ActorID: "bob", Audience: nori.AudienceShared}, nori.AudienceShared, "Mismatch", "Should fail", 0.5); !errors.Is(err, nori.ErrUnauthorized) {
+		t.Fatalf("Postgres H1: DispatchTask(shared) on conv_alice must fail ErrUnauthorized, got %v", err)
+	}
+
+	// H7: Same-ID daily log on another date survives ForgetDailyLogEntry under Postgres.
+	if _, err := rt.AppendDailyLog(ctx, aliceScope, nori.AudiencePrivate, nori.DailyLogEntry{
+		ID:      "pg_same_id",
+		Date:    "2026-12-01",
+		Section: "Context",
+		Content: "Temporary vendor call on Dec 1",
+	}); err != nil {
+		t.Fatalf("Postgres AppendDailyLog 12-01: %v", err)
+	}
+	if _, err := rt.AppendDailyLog(ctx, aliceScope, nori.AudiencePrivate, nori.DailyLogEntry{
+		ID:      "pg_same_id",
+		Date:    "2026-12-02",
+		Section: "Context",
+		Content: "Confirmed Aurora summit itinerary",
+	}); err != nil {
+		t.Fatalf("Postgres AppendDailyLog 12-02: %v", err)
+	}
+	if err := rt.ForgetDailyLogEntry(ctx, aliceScope, "2026-12-01", "pg_same_id"); err != nil {
+		t.Fatalf("Postgres ForgetDailyLogEntry 12-01: %v", err)
+	}
+	pgDay2, err := rt.GetDailyLogsByDate(ctx, aliceScope, nori.AudiencePrivate, "2026-12-02")
+	if err != nil {
+		t.Fatalf("Postgres GetDailyLogsByDate 12-02: %v", err)
+	}
+	foundSameID := false
+	for _, e := range pgDay2 {
+		if e.ID == "pg_same_id" && strings.Contains(e.Content, "Aurora summit") {
+			foundSameID = true
+		}
+	}
+	if !foundSameID {
+		t.Fatalf("Postgres H7: same-ID entry on 2026-12-02 was erroneously deleted: %+v", pgDay2)
+	}
+
+	// H11: Bob remembering matching shared memory does NOT clear Alice's shared tombstone.
+	aliceSh := nori.Scope{NamespaceID: aliceScope.NamespaceID, AgentID: aliceScope.AgentID, ConversationID: "conv_shared", ActorID: "alice", Audience: nori.AudienceShared}
+	bobSh := nori.Scope{NamespaceID: aliceScope.NamespaceID, AgentID: aliceScope.AgentID, ConversationID: "conv_shared", ActorID: "bob", Audience: nori.AudienceShared}
+	shMem, err := rt.Remember(ctx, aliceSh, nori.AudienceShared, runtime.RememberRequest{
+		Content: "Shared vendor Keystone contract",
+		About:   "the team",
+	})
+	if err != nil {
+		t.Fatalf("Postgres Remember shared alice: %v", err)
+	}
+	if err := rt.Forget(ctx, aliceSh, shMem.ID); err != nil {
+		t.Fatalf("Postgres Forget shared alice: %v", err)
+	}
+	if _, err := rt.Remember(ctx, bobSh, nori.AudienceShared, runtime.RememberRequest{
+		Content: "Shared vendor Keystone contract",
+		About:   "the team",
+	}); err != nil {
+		t.Fatalf("Postgres Remember shared bob: %v", err)
+	}
+	shTombs, err := rt.ListMemoryTombstones(ctx, aliceSh, nori.AudienceShared)
+	if err != nil || len(shTombs) == 0 {
+		t.Fatalf("Postgres H11: Bob cleared Alice's shared tombstone! err=%v tombs=%+v", err, shTombs)
+	}
+
+	// M1: Turkish Unicode 'İ' snippet under Postgres.
+	if _, err := rt.Remember(ctx, aliceScope, nori.AudiencePrivate, runtime.RememberRequest{
+		Content: "İZMİR olive oil tasting notes for winter cooking",
+		About:   "the user",
+	}); err != nil {
+		t.Fatalf("Postgres Remember Unicode: %v", err)
+	}
+	pgUniHits, err := rt.SearchMemories(ctx, aliceScope, nori.AudiencePrivate, "tasting", "core", 5)
+	if err != nil || len(pgUniHits) == 0 || !utf8.ValidString(pgUniHits[0].Snippet) {
+		t.Fatalf("Postgres M1: Unicode snippet invalid: err=%v hits=%+v", err, pgUniHits)
 	}
 }

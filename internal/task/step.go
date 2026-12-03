@@ -304,9 +304,17 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 		return false, errors.New("task: model resolver and guard are required")
 	}
 
-	var coreMemories []nori.CoreMemory
+	var (
+		coreMemories []nori.CoreMemory
+		tombstones   []nori.MemoryTombstone
+	)
 	if r.cfg.Memory != nil {
-		coreMemories, err = r.cfg.Memory.ListCoreMemories(ctx, taskScope, taskScope.EffectiveAudience())
+		aud := taskScope.EffectiveAudience()
+		coreMemories, err = r.cfg.Memory.ListCoreMemories(ctx, taskScope, aud)
+		if err != nil {
+			return false, err
+		}
+		tombstones, err = r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, aud)
 		if err != nil {
 			return false, err
 		}
@@ -368,13 +376,16 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 		})
 	}
 
+	promptTask := redactTaskForPrompt(tr, tombstones)
+	promptHistory := redactChatHistory(st.History, tombstones, tr.Request, tr.Origin.InputID)
+
 	msgs := prompts.BuildTaskMessages(prompts.TaskPromptInput{
 		Surface:           r.cfg.Surface,
-		Task:              tr,
+		Task:              promptTask,
 		CoreMemories:      coreMemories,
 		Skills:            enabledSkills,
 		CapabilityCatalog: capCatalog,
-		History:           st.History,
+		History:           promptHistory,
 		Now:               r.now(),
 	})
 

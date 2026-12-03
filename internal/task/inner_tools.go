@@ -76,7 +76,7 @@ func (f *flexInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// handleInnerTool executes one of the 10 Wave D inner-loop built-in tools.
+// handleInnerTool executes one of the built-in inner-loop task tools.
 // Returns (handled, toolMsg, fatalErr).
 func (r *Runner) handleInnerTool(
 	ctx context.Context,
@@ -86,9 +86,37 @@ func (r *Runner) handleInnerTool(
 	step int,
 	tc nori.ModelToolCall,
 ) (bool, nori.ChatMessage, error) {
-	var out any
-	var toolErr error
+	handled, out, toolErr, fatalErr := r.executeInnerTool(ctx, taskScope, tr, st, step, tc)
+	if !handled {
+		return false, nori.ChatMessage{}, nil
+	}
+	if fatalErr != nil {
+		return true, nori.ChatMessage{}, fatalErr
+	}
+	if toolErr != nil {
+		return true, nori.ChatMessage{
+			Role:       nori.RoleTool,
+			ToolCallID: tc.ID,
+			Name:       tc.Name,
+			Content:    marshalJSON(map[string]any{"error": toolErr.Error()}),
+		}, nil
+	}
+	return true, nori.ChatMessage{
+		Role:       nori.RoleTool,
+		ToolCallID: tc.ID,
+		Name:       tc.Name,
+		Content:    marshalJSON(out),
+	}, nil
+}
 
+func (r *Runner) executeInnerTool(
+	ctx context.Context,
+	taskScope nori.Scope,
+	tr *nori.TaskRun,
+	st *taskState,
+	step int,
+	tc nori.ModelToolCall,
+) (handled bool, out any, toolErr error, fatalErr error) {
 	switch tc.Name {
 	case "capability_load":
 		out, toolErr = r.execCapabilityLoad(ctx, taskScope, st, tc.Arguments)
@@ -113,30 +141,17 @@ func (r *Runner) handleInnerTool(
 	case "memory_read":
 		out, toolErr = r.execMemoryRead(ctx, taskScope, tr, tc.Arguments)
 	case "memory_search":
-		out, toolErr = r.execMemorySearch(ctx, taskScope, tc.Arguments)
+		out, toolErr = r.execMemorySearch(ctx, taskScope, tr, tc.Arguments)
 	case "memory_get":
 		out, toolErr = r.execMemoryGet(ctx, taskScope, tr, tc.Arguments)
 	default:
-		return false, nori.ChatMessage{}, nil
+		return false, nil, nil, nil
 	}
 
 	if ctx.Err() != nil {
-		return true, nori.ChatMessage{}, ctx.Err()
+		return true, nil, nil, ctx.Err()
 	}
-	if toolErr != nil {
-		return true, nori.ChatMessage{
-			Role:       nori.RoleTool,
-			ToolCallID: tc.ID,
-			Name:       tc.Name,
-			Content:    marshalJSON(map[string]any{"error": toolErr.Error()}),
-		}, nil
-	}
-	return true, nori.ChatMessage{
-		Role:       nori.RoleTool,
-		ToolCallID: tc.ID,
-		Name:       tc.Name,
-		Content:    marshalJSON(out),
-	}, nil
+	return true, out, toolErr, nil
 }
 
 // 1. capability_load
@@ -513,16 +528,21 @@ func (r *Runner) execComposeScript(
 			toolName == "conversation_find" || toolName == "result_list" || toolName == "result_read" ||
 			toolName == "upload_inspect" || toolName == "upload_read_text" ||
 			toolName == "memory_read" || toolName == "memory_search" || toolName == "memory_get" {
-			_, msg, err := r.handleInnerTool(ctx, taskScope, tr, st, step, nori.ModelToolCall{
+			_, outVal, toolErr, fatalErr := r.executeInnerTool(ctx, taskScope, tr, st, step, nori.ModelToolCall{
 				ID:        subCallID,
 				Name:      toolName,
 				Arguments: argBytes,
 			})
-			if err != nil {
-				return nil, callSummary{Index: idx, StepID: stepID, Tool: toolName, Status: "failed", Error: err.Error()}, err
+			if fatalErr != nil {
+				return nil, callSummary{Index: idx, StepID: stepID, Tool: toolName, Status: "failed", Error: fatalErr.Error()}, fatalErr
+			}
+			if toolErr != nil {
+				return nil, callSummary{Index: idx, StepID: stepID, Tool: toolName, Status: "failed", Error: toolErr.Error()}, toolErr
 			}
 			var decoded any
-			_ = json.Unmarshal([]byte(msg.Content), &decoded)
+			if b, mErr := json.Marshal(outVal); mErr == nil {
+				_ = json.Unmarshal(b, &decoded)
+			}
 			return decoded, callSummary{Index: idx, StepID: stepID, Tool: toolName, Status: "succeeded"}, nil
 		}
 
@@ -958,11 +978,22 @@ func (r *Runner) execTaskHistoryRead(
 		return nil, fmt.Errorf("task_history_read: invalid arguments: %w", err)
 	}
 
+	var tombs []nori.MemoryTombstone
+	if r.cfg.Memory != nil {
+		var tErr error
+		tombs, tErr = r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience())
+		if tErr != nil {
+			return nil, tErr
+		}
+	}
+
 	// Mode A: History transcript paging for current (or specified) task when
 	// history_ref, before (including 0 / "0" for start-from-end), or offset is supplied.
 	if strings.TrimSpace(args.HistoryRef) != "" || args.Before != nil || args.Offset > 0 {
 		history := st.History
 		displayTaskID := tr.ID
+		targetRequest := tr.Request
+		targetOriginInputID := tr.Origin.InputID
 		targetID := strings.TrimSpace(args.TaskID)
 		if targetID != "" && targetID != tr.ID {
 			targetTask, err := r.GetTask(ctx, taskScope, targetID)
@@ -979,10 +1010,14 @@ func (r *Runner) execTaskHistoryRead(
 			}
 			history = loaded.History
 			displayTaskID = targetID
+			targetRequest = targetTask.Request
+			targetOriginInputID = targetTask.Origin.InputID
 			if targetTask.Tainted {
 				tr.Tainted = true
 			}
 		}
+
+		history = redactChatHistory(history, tombs, targetRequest, targetOriginInputID)
 
 		pageLimit := int(args.Limit)
 		if pageLimit <= 0 {
@@ -1053,7 +1088,7 @@ func (r *Runner) execTaskHistoryRead(
 		}
 		ops, _ := r.ListTaskToolCalls(ctx, taskScope, targetID)
 		return map[string]any{
-			"task":       summarizeTaskRun(target),
+			"task":       summarizeTaskRun(target, tombs),
 			"operations": summarizeOperations(ops),
 			"note":       untrustedHistoryNotice,
 		}, nil
@@ -1085,7 +1120,7 @@ func (r *Runner) execTaskHistoryRead(
 		if tk.Tainted && tk.Outcome != nil && strings.TrimSpace(tk.Outcome.Answer) != "" {
 			tr.Tainted = true
 		}
-		summaries = append(summaries, summarizeTaskRun(tk))
+		summaries = append(summaries, summarizeTaskRun(tk, tombs))
 	}
 	return map[string]any{
 		"tasks": summaries,
@@ -1094,12 +1129,26 @@ func (r *Runner) execTaskHistoryRead(
 	}, nil
 }
 
-func summarizeTaskRun(tk nori.TaskRun) map[string]any {
+func summarizeTaskRun(tk nori.TaskRun, tombs []nori.MemoryTombstone) map[string]any {
+	title := tk.Title
+	request := tk.Request
+	errStr := tk.Error
+	if len(tombs) > 0 {
+		if r, changed := memory.RedactForgottenSpans(title, tk.Origin.InputID, tombs); changed {
+			title = r
+		}
+		if r, changed := memory.RedactForgottenSpans(request, tk.Origin.InputID, tombs); changed {
+			request = r
+		}
+		if r, changed := memory.RedactForgottenSpans(errStr, "", tombs); changed {
+			errStr = r
+		}
+	}
 	m := map[string]any{
 		"task_id":         tk.ID,
-		"title":           tk.Title,
+		"title":           title,
 		"status":          tk.Status,
-		"request":         tk.Request,
+		"request":         request,
 		"step":            tk.Step,
 		"conversation_id": tk.Origin.ConversationID,
 		"created_at":      tk.CreatedAt,
@@ -1114,17 +1163,37 @@ func summarizeTaskRun(tk nori.TaskRun) map[string]any {
 	if tk.CompletedAt != nil {
 		m["completed_at"] = tk.CompletedAt
 	}
-	if tk.Error != "" {
-		m["error"] = tk.Error
+	if errStr != "" {
+		m["error"] = errStr
 	}
 	if tk.Outcome != nil {
-		m["answer"] = tk.Outcome.Answer
-		m["incomplete"] = tk.Outcome.Incomplete
-		if tk.Outcome.IncompleteReason != "" {
-			m["incomplete_reason"] = tk.Outcome.IncompleteReason
-		}
+		answer := tk.Outcome.Answer
+		incompleteReason := tk.Outcome.IncompleteReason
+		var unmet []string
 		if len(tk.Outcome.Unmet) > 0 {
-			m["unmet"] = tk.Outcome.Unmet
+			unmet = make([]string, len(tk.Outcome.Unmet))
+			copy(unmet, tk.Outcome.Unmet)
+		}
+		if len(tombs) > 0 {
+			if r, changed := memory.RedactForgottenSpans(answer, "", tombs); changed {
+				answer = r
+			}
+			if r, changed := memory.RedactForgottenSpans(incompleteReason, "", tombs); changed {
+				incompleteReason = r
+			}
+			for i := range unmet {
+				if r, changed := memory.RedactForgottenSpans(unmet[i], "", tombs); changed {
+					unmet[i] = r
+				}
+			}
+		}
+		m["answer"] = answer
+		m["incomplete"] = tk.Outcome.Incomplete
+		if incompleteReason != "" {
+			m["incomplete_reason"] = incompleteReason
+		}
+		if len(unmet) > 0 {
+			m["unmet"] = unmet
 		}
 	}
 	return m
@@ -1168,15 +1237,17 @@ func (r *Runner) execConversationRead(
 	msgID := strings.TrimSpace(args.MessageID)
 
 	if msgID != "" {
-		msg, err := r.findAuthorizedMessage(ctx, taskScope, convID, msgID)
+		msg, srcInputID, err := r.findAuthorizedMessage(ctx, taskScope, convID, msgID)
 		if err != nil {
 			return nil, err
 		}
 		if r.cfg.Memory != nil {
-			if tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience()); tErr == nil && len(tombs) > 0 {
-				if redacted, changed := memory.RedactForgottenSpans(msg.Text, "", tombs); changed {
-					msg.Text = redacted
-				}
+			tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience())
+			if tErr != nil {
+				return nil, tErr
+			}
+			if len(tombs) > 0 {
+				msg = redactConversationMessage(msg, srcInputID, tombs)
 			}
 		}
 		if messageTaintsTask(tr, msg) {
@@ -1199,16 +1270,18 @@ func (r *Runner) execConversationRead(
 		limit = 50
 	}
 
-	msgs, err := r.listAuthorizedConversationMessages(ctx, taskScope, convID, limit)
+	msgs, turnInputIDs, err := r.listAuthorizedConversationMessages(ctx, taskScope, convID, limit)
 	if err != nil {
 		return nil, err
 	}
 	if r.cfg.Memory != nil {
-		if tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience()); tErr == nil && len(tombs) > 0 {
+		tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience())
+		if tErr != nil {
+			return nil, tErr
+		}
+		if len(tombs) > 0 {
 			for i := range msgs {
-				if redacted, changed := memory.RedactForgottenSpans(msgs[i].Text, "", tombs); changed {
-					msgs[i].Text = redacted
-				}
+				msgs[i] = redactConversationMessage(msgs[i], turnInputIDs[msgs[i].TurnID], tombs)
 			}
 		}
 	}
@@ -1259,6 +1332,7 @@ func (r *Runner) execConversationFind(
 	}
 
 	var candidates []nori.Message
+	turnInputIDs := make(map[string]string)
 	err := r.cfg.Store.WithTx(ctx, taskScope, func(tx store.Tx) error {
 		convRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindConversation})
 		if err != nil {
@@ -1280,6 +1354,24 @@ func (r *Runner) execConversationFind(
 				continue
 			}
 			allowedConvs[conv.ID] = true
+		}
+
+		turnOpts := store.ListRecordsOpts{Kind: store.KindTurn}
+		if targetConvID != "" {
+			turnOpts.KeyPrefix = targetConvID + "/"
+		}
+		turnRecs, err := tx.ListRecords(ctx, turnOpts)
+		if err != nil {
+			return err
+		}
+		for _, rec := range turnRecs {
+			var t nori.Turn
+			if uErr := json.Unmarshal(rec.Payload, &t); uErr != nil {
+				continue
+			}
+			if allowedConvs[t.ConversationID] && t.ID != "" && t.InputID != "" {
+				turnInputIDs[t.ID] = t.InputID
+			}
 		}
 
 		// If targetConvID was explicitly requested or default origin conv is allowed, scan messages.
@@ -1309,8 +1401,10 @@ func (r *Runner) execConversationFind(
 
 	var tombs []nori.MemoryTombstone
 	if r.cfg.Memory != nil {
-		if loaded, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience()); tErr == nil {
-			tombs = loaded
+		var tErr error
+		tombs, tErr = r.cfg.Memory.ListMemoryTombstones(ctx, taskScope, taskScope.EffectiveAudience())
+		if tErr != nil {
+			return nil, tErr
 		}
 	}
 
@@ -1324,9 +1418,7 @@ func (r *Runner) execConversationFind(
 	var matches []scoredMsg
 	for _, m := range candidates {
 		if len(tombs) > 0 {
-			if redacted, changed := memory.RedactForgottenSpans(m.Text, "", tombs); changed {
-				m.Text = redacted
-			}
+			m = redactConversationMessage(m, turnInputIDs[m.TurnID], tombs)
 		}
 		lowerText := strings.ToLower(m.Text)
 		if lowerText == "" {
@@ -1389,8 +1481,9 @@ func (r *Runner) execConversationFind(
 	}, nil
 }
 
-func (r *Runner) findAuthorizedMessage(ctx context.Context, scope nori.Scope, convID, targetID string) (nori.Message, error) {
+func (r *Runner) findAuthorizedMessage(ctx context.Context, scope nori.Scope, convID, targetID string) (nori.Message, string, error) {
 	var found nori.Message
+	var foundInputID string
 	var ok bool
 	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
 		convRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindConversation})
@@ -1415,23 +1508,39 @@ func (r *Runner) findAuthorizedMessage(ctx context.Context, scope nori.Scope, co
 			if rec, gErr := tx.GetRecord(ctx, store.KindMessage, convID+"/"+targetID); gErr == nil {
 				if uErr := json.Unmarshal(rec.Payload, &found); uErr == nil {
 					ok = true
+					if found.TurnID != "" {
+						if tRec, tgErr := tx.GetRecord(ctx, store.KindTurn, convID+"/"+found.TurnID); tgErr == nil {
+							var t nori.Turn
+							if json.Unmarshal(tRec.Payload, &t) == nil {
+								foundInputID = t.InputID
+							}
+						}
+					}
 					return nil
 				}
 			}
 		}
 
-		// Resolve raw input_id -> turn_id if caller passed an input_id.
+		// Resolve turn_id -> input_id and raw input_id -> turn_id if caller passed an input_id.
 		matchedTurnIDs := make(map[string]bool)
+		turnInputIDs := make(map[string]string)
 		turnRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindTurn})
-		if err == nil {
-			for _, rec := range turnRecs {
-				var t nori.Turn
-				if uErr := json.Unmarshal(rec.Payload, &t); uErr != nil {
-					continue
-				}
-				if t.InputID == targetID && allowedConvs[t.ConversationID] {
-					matchedTurnIDs[t.ID] = true
-				}
+		if err != nil {
+			return err
+		}
+		for _, rec := range turnRecs {
+			var t nori.Turn
+			if uErr := json.Unmarshal(rec.Payload, &t); uErr != nil {
+				continue
+			}
+			if !allowedConvs[t.ConversationID] {
+				continue
+			}
+			if t.ID != "" && t.InputID != "" {
+				turnInputIDs[t.ID] = t.InputID
+			}
+			if t.InputID == targetID {
+				matchedTurnIDs[t.ID] = true
 			}
 		}
 
@@ -1449,6 +1558,7 @@ func (r *Runner) findAuthorizedMessage(ctx context.Context, scope nori.Scope, co
 			}
 			if m.ID == targetID || (matchedTurnIDs[m.TurnID] && m.Role == nori.RoleUser) {
 				found = m
+				foundInputID = turnInputIDs[m.TurnID]
 				ok = true
 				return nil
 			}
@@ -1456,16 +1566,17 @@ func (r *Runner) findAuthorizedMessage(ctx context.Context, scope nori.Scope, co
 		return nil
 	})
 	if err != nil {
-		return nori.Message{}, err
+		return nori.Message{}, "", err
 	}
 	if !ok {
-		return nori.Message{}, fmt.Errorf("%w: message %q not found", nori.ErrNotFound, targetID)
+		return nori.Message{}, "", fmt.Errorf("%w: message %q not found", nori.ErrNotFound, targetID)
 	}
-	return found, nil
+	return found, foundInputID, nil
 }
 
-func (r *Runner) listAuthorizedConversationMessages(ctx context.Context, scope nori.Scope, convID string, limit int) ([]nori.Message, error) {
+func (r *Runner) listAuthorizedConversationMessages(ctx context.Context, scope nori.Scope, convID string, limit int) ([]nori.Message, map[string]string, error) {
 	var out []nori.Message
+	turnInputIDs := make(map[string]string)
 	err := r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
 		convRec, err := tx.GetRecord(ctx, store.KindConversation, convID)
 		if err != nil {
@@ -1477,6 +1588,23 @@ func (r *Runner) listAuthorizedConversationMessages(ctx context.Context, scope n
 		}
 		if !canReadConversation(scope, conv) {
 			return nori.ErrUnauthorized
+		}
+
+		turnRecs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
+			Kind:      store.KindTurn,
+			KeyPrefix: convID + "/",
+		})
+		if err != nil {
+			return err
+		}
+		for _, rec := range turnRecs {
+			var t nori.Turn
+			if uErr := json.Unmarshal(rec.Payload, &t); uErr != nil {
+				continue
+			}
+			if t.ID != "" && t.InputID != "" {
+				turnInputIDs[t.ID] = t.InputID
+			}
 		}
 
 		recs, err := tx.ListRecords(ctx, store.ListRecordsOpts{
@@ -1497,7 +1625,7 @@ func (r *Runner) listAuthorizedConversationMessages(ctx context.Context, scope n
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
@@ -1508,7 +1636,7 @@ func (r *Runner) listAuthorizedConversationMessages(ctx context.Context, scope n
 	if limit > 0 && len(out) > limit {
 		out = out[len(out)-limit:]
 	}
-	return out, nil
+	return out, turnInputIDs, nil
 }
 
 func messageTaintsTask(tr *nori.TaskRun, m nori.Message) bool {
@@ -1898,7 +2026,6 @@ func (r *Runner) execMemoryRead(
 		row := map[string]any{
 			"memory_id":  m.ID,
 			"about":      m.About,
-			"text":       m.Content,
 			"content":    m.Content,
 			"visibility": m.Visibility,
 			"revision":   m.Revision,
@@ -1936,8 +2063,15 @@ func (r *Runner) execMemoryRead(
 				return nil, wmErr
 			}
 		} else if wm != nil {
-			if tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, memScope, aud); tErr == nil && len(tombs) > 0 {
+			tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, memScope, aud)
+			if tErr != nil {
+				return nil, tErr
+			}
+			if len(tombs) > 0 {
 				wm, _ = memory.ScrubWorkingMemory(wm, tombs)
+			}
+			if workingMemoryTaintsTask(tr, aud, wm) {
+				tr.Tainted = true
 			}
 			items := make([]map[string]any, 0, len(wm.Items))
 			for _, it := range wm.Items {
@@ -1968,6 +2102,7 @@ func (r *Runner) execMemoryRead(
 func (r *Runner) execMemorySearch(
 	ctx context.Context,
 	taskScope nori.Scope,
+	tr *nori.TaskRun,
 	rawArgs json.RawMessage,
 ) (any, error) {
 	if r.cfg.Memory == nil {
@@ -2007,6 +2142,15 @@ func (r *Runner) execMemorySearch(
 	}
 	results := make([]map[string]any, 0, len(hits))
 	for _, h := range hits {
+		if h.SourceTaskID != "" {
+			tr.Tainted = true
+		}
+		if h.Layer == nori.MemoryLayerWorking {
+			if (h.SourceActorID != "" && h.SourceActorID != tr.Origin.ActorID) ||
+				(aud == nori.AudienceShared && (h.Section == "gist" || h.SourceActorID != tr.Origin.ActorID)) {
+				tr.Tainted = true
+			}
+		}
 		item := map[string]any{
 			"layer":      h.Layer,
 			"id":         h.ID,
@@ -2065,14 +2209,23 @@ func (r *Runner) execMemoryGet(
 		return nil, errors.New("memory service is unavailable")
 	}
 	var args struct {
-		Target         string `json:"target"`
-		MemoryID       string `json:"memory_id"`
-		Date           string `json:"date"`
-		EntryID        string `json:"entry_id"`
-		ConversationID string `json:"conversation_id"`
+		Target         string  `json:"target"`
+		MemoryID       string  `json:"memory_id"`
+		Date           string  `json:"date"`
+		EntryID        string  `json:"entry_id"`
+		ConversationID string  `json:"conversation_id"`
+		Limit          flexInt `json:"limit"`
 	}
 	if err := json.Unmarshal(rawArgs, &args); err != nil {
 		return nil, fmt.Errorf("memory_get: invalid arguments: %w", err)
+	}
+
+	limit := int(args.Limit)
+	if limit <= 0 {
+		limit = maxListLimit
+	}
+	if limit > 50 {
+		limit = 50
 	}
 
 	target := strings.ToLower(strings.TrimSpace(args.Target))
@@ -2093,7 +2246,6 @@ func (r *Runner) execMemoryGet(
 			}
 			row := map[string]any{
 				"memory_id":  m.ID,
-				"text":       m.Content,
 				"content":    m.Content,
 				"about":      m.About,
 				"section":    m.Section,
@@ -2114,11 +2266,16 @@ func (r *Runner) execMemoryGet(
 		if err != nil {
 			return nil, err
 		}
-		items := make([]map[string]any, 0, len(memories))
+		items := make([]map[string]any, 0, min(len(memories), limit))
+		totalBytes := 0
+		truncated := false
 		for _, m := range memories {
-			items = append(items, map[string]any{
+			if len(items) >= limit {
+				truncated = true
+				break
+			}
+			row := map[string]any{
 				"memory_id":  m.ID,
-				"text":       m.Content,
 				"content":    m.Content,
 				"about":      m.About,
 				"section":    m.Section,
@@ -2127,13 +2284,22 @@ func (r *Runner) execMemoryGet(
 				"revision":   m.Revision,
 				"created_at": m.CreatedAt,
 				"updated_at": m.UpdatedAt,
-			})
+			}
+			b, _ := json.Marshal(row)
+			if len(items) > 0 && totalBytes+len(b) > maxPageLimit {
+				truncated = true
+				break
+			}
+			totalBytes += len(b)
+			items = append(items, row)
 		}
 		return map[string]any{
-			"target":   nori.MemoryLayerCore,
-			"memories": items,
-			"count":    len(items),
-			"note":     untrustedMemoryNotice,
+			"target":      nori.MemoryLayerCore,
+			"memories":    items,
+			"count":       len(items),
+			"total_count": len(memories),
+			"truncated":   truncated,
+			"note":        untrustedMemoryNotice,
 		}, nil
 
 	case nori.MemoryLayerDailyLog, "log":
@@ -2143,16 +2309,42 @@ func (r *Runner) execMemoryGet(
 		if err != nil {
 			return nil, err
 		}
-		outEntries := make([]map[string]any, 0, len(entries))
+		tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, memScope, aud)
+		if tErr != nil {
+			return nil, tErr
+		}
+		eligible := make([]nori.DailyLogEntry, 0, len(entries))
 		for _, e := range entries {
 			if entryID != "" && e.ID != entryID {
 				continue
+			}
+			tombMatched := false
+			for _, tomb := range tombs {
+				if memory.MatchesDailyLogEntry(tomb, e) {
+					tombMatched = true
+					break
+				}
+			}
+			if tombMatched {
+				continue
+			}
+			eligible = append(eligible, e)
+		}
+		if entryID != "" && len(eligible) == 0 {
+			return nil, fmt.Errorf("%w: no daily log entry %q found on %s", nori.ErrNotFound, entryID, date)
+		}
+		outEntries := make([]map[string]any, 0, min(len(eligible), limit))
+		totalBytes := 0
+		truncated := false
+		for _, e := range eligible {
+			if len(outEntries) >= limit {
+				truncated = true
+				break
 			}
 			row := map[string]any{
 				"entry_id":   e.ID,
 				"date":       e.Date,
 				"section":    e.Section,
-				"text":       e.Content,
 				"content":    e.Content,
 				"about":      e.About,
 				"visibility": e.Visibility,
@@ -2167,17 +2359,25 @@ func (r *Runner) execMemoryGet(
 			if e.SourceTaskID != "" {
 				row["source_task_id"] = e.SourceTaskID
 			}
+			b, _ := json.Marshal(row)
+			if len(outEntries) > 0 && totalBytes+len(b) > maxPageLimit {
+				truncated = true
+				break
+			}
+			totalBytes += len(b)
+			if e.SourceTaskID != "" {
+				tr.Tainted = true
+			}
 			outEntries = append(outEntries, row)
 		}
-		if entryID != "" && len(outEntries) == 0 {
-			return nil, fmt.Errorf("%w: no daily log entry %q found on %s", nori.ErrNotFound, entryID, date)
-		}
 		return map[string]any{
-			"target":  nori.MemoryLayerDailyLog,
-			"date":    date,
-			"entries": outEntries,
-			"count":   len(outEntries),
-			"note":    untrustedMemoryNotice,
+			"target":      nori.MemoryLayerDailyLog,
+			"date":        date,
+			"entries":     outEntries,
+			"count":       len(outEntries),
+			"total_count": len(eligible),
+			"truncated":   truncated,
+			"note":        untrustedMemoryNotice,
 		}, nil
 
 	case nori.MemoryLayerWorking:
@@ -2193,8 +2393,15 @@ func (r *Runner) execMemoryGet(
 			return nil, err
 		}
 		if wm != nil {
-			if tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, memScope, aud); tErr == nil && len(tombs) > 0 {
+			tombs, tErr := r.cfg.Memory.ListMemoryTombstones(ctx, memScope, aud)
+			if tErr != nil {
+				return nil, tErr
+			}
+			if len(tombs) > 0 {
 				wm, _ = memory.ScrubWorkingMemory(wm, tombs)
+			}
+			if workingMemoryTaintsTask(tr, aud, wm) {
+				tr.Tainted = true
 			}
 		}
 		return map[string]any{
@@ -2206,6 +2413,109 @@ func (r *Runner) execMemoryGet(
 	default:
 		return nil, errors.New("memory_get target must be \"core\", \"daily_log\" (or \"log\"), or \"working\"")
 	}
+}
+
+func workingMemoryTaintsTask(tr *nori.TaskRun, aud nori.Audience, wm *nori.WorkingMemory) bool {
+	if wm == nil {
+		return false
+	}
+	if aud == nori.AudienceShared {
+		if strings.TrimSpace(wm.Gist) != "" {
+			return true
+		}
+		for _, it := range wm.Items {
+			if it.SourceActorID != tr.Origin.ActorID {
+				return true
+			}
+		}
+		return false
+	}
+	for _, it := range wm.Items {
+		if it.SourceActorID != "" && it.SourceActorID != tr.Origin.ActorID {
+			return true
+		}
+	}
+	return false
+}
+
+func redactConversationMessage(m nori.Message, sourceInputID string, tombs []nori.MemoryTombstone) nori.Message {
+	if len(tombs) == 0 {
+		return m
+	}
+	if redacted, changed := memory.RedactForgottenSpans(m.Text, sourceInputID, tombs); changed {
+		m.Text = redacted
+	}
+	if len(m.Parts) > 0 {
+		parts := make([]json.RawMessage, len(m.Parts))
+		for i, part := range m.Parts {
+			if rPart, changed := memory.RedactForgottenJSON(part, sourceInputID, tombs); changed {
+				parts[i] = rPart
+			} else {
+				parts[i] = part
+			}
+		}
+		m.Parts = parts
+	}
+	return m
+}
+
+func redactTaskForPrompt(tr nori.TaskRun, tombs []nori.MemoryTombstone) nori.TaskRun {
+	if len(tombs) == 0 {
+		return tr
+	}
+	if r, changed := memory.RedactForgottenSpans(tr.Request, tr.Origin.InputID, tombs); changed {
+		tr.Request = r
+	}
+	if r, changed := memory.RedactForgottenSpans(tr.Title, tr.Origin.InputID, tombs); changed {
+		tr.Title = r
+	}
+	if len(tr.PendingCommands) > 0 {
+		cmds := make([]nori.TaskCommand, len(tr.PendingCommands))
+		for i, cmd := range tr.PendingCommands {
+			if r, changed := memory.RedactForgottenSpans(cmd.Text, "", tombs); changed {
+				cmd.Text = r
+			}
+			if r, changed := memory.RedactForgottenSpans(cmd.Title, "", tombs); changed {
+				cmd.Title = r
+			}
+			if len(cmd.EditedArguments) > 0 {
+				if rArgs, changed := memory.RedactForgottenJSON(cmd.EditedArguments, "", tombs); changed {
+					cmd.EditedArguments = rArgs
+				}
+			}
+			cmds[i] = cmd
+		}
+		tr.PendingCommands = cmds
+	}
+	return tr
+}
+
+func redactChatHistory(history []nori.ChatMessage, tombs []nori.MemoryTombstone, originRequest, originInputID string) []nori.ChatMessage {
+	if len(tombs) == 0 || len(history) == 0 {
+		return history
+	}
+	out := make([]nori.ChatMessage, len(history))
+	for i, m := range history {
+		srcInputID := ""
+		if i == 0 && m.Role == nori.RoleUser && originRequest != "" && m.Content == originRequest {
+			srcInputID = originInputID
+		}
+		if redacted, changed := memory.RedactForgottenTextOrJSON(m.Content, srcInputID, tombs); changed {
+			m.Content = redacted
+		}
+		if len(m.ToolCalls) > 0 {
+			calls := make([]nori.ModelToolCall, len(m.ToolCalls))
+			for j, tc := range m.ToolCalls {
+				if rArgs, changed := memory.RedactForgottenJSON(tc.Arguments, srcInputID, tombs); changed {
+					tc.Arguments = rArgs
+				}
+				calls[j] = tc
+			}
+			m.ToolCalls = calls
+		}
+		out[i] = m
+	}
+	return out
 }
 
 func findTaskAttachment(atts []nori.AttachmentMeta, id string) (nori.AttachmentMeta, bool) {

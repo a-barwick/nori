@@ -39,7 +39,7 @@ func ConversationTools() []nori.ToolSpec {
 		{
 			Name:        "remember",
 			Description: "Save or update a durable Core Memory fact or preference stated by the user.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"about":{"type":"string","description":"Who the memory is about (e.g. 'the user' or a person's name)."},"content":{"type":"string","description":"Concise third-person fact or preference (<= 2000 bytes)."},"replaces":{"type":"string","description":"Optional existing Core Memory ID being updated."},"section":{"type":"string","description":"Optional category label."}},"required":["about","content"]}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"about":{"type":"string","description":"Who the memory is about (e.g. 'the user' or a person's name)."},"content":{"type":"string","description":"Concise third-person fact or preference (<= 2000 bytes)."},"pinned":{"type":"boolean","description":"Optional flag to pin or unpin this Core Memory."},"replaces":{"type":"string","description":"Optional existing Core Memory ID being updated."},"section":{"type":"string","description":"Optional category label."}},"required":["about","content"]}`),
 		},
 		{
 			Name:        "steer",
@@ -122,7 +122,7 @@ func TaskCoreTools() []nori.ToolSpec {
 		{
 			Name:        "memory_get",
 			Description: "Fetch visible Core Memories (optionally a specific memory_id), a YYYY-MM-DD Daily Log (optionally a specific entry_id), or Working Memory respecting audience visibility.",
-			Parameters:  json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string","description":"Optional conversation_id when target='working'; defaults to the task's origin conversation."},"date":{"type":"string","description":"Date in YYYY-MM-DD format when target='daily_log' or 'log'."},"entry_id":{"type":"string","description":"Optional daily log entry_id to fetch on the specified date."},"memory_id":{"type":"string","description":"Optional specific Core Memory ID when target='core'."},"target":{"type":"string","enum":["core","daily_log","log","working"],"description":"Memory layer to read: 'core', 'daily_log' (alias 'log'), or 'working'."}},"required":["target"]}`),
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string","description":"Optional conversation_id when target='working'; defaults to the task's origin conversation."},"date":{"type":"string","description":"Date in YYYY-MM-DD format when target='daily_log' or 'log'."},"entry_id":{"type":"string","description":"Optional daily log entry_id to fetch on the specified date."},"limit":{"type":"integer","description":"Optional max entries to return (1-50, default 25)."},"memory_id":{"type":"string","description":"Optional specific Core Memory ID when target='core'."},"target":{"type":"string","enum":["core","daily_log","log","working"],"description":"Memory layer to read: 'core', 'daily_log' (alias 'log'), or 'working'."}},"required":["target"]}`),
 		},
 		{
 			Name:        "memory_read",
