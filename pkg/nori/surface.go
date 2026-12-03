@@ -341,6 +341,14 @@ type ResultStore interface {
 	ReadResult(ctx context.Context, req ResultReadRequest) (ResultReadResult, error)
 }
 
+// TaskBudgetProvider supplies an optional default per-task spending budget in USD
+// when a dispatched task does not specify a positive BudgetUSD.
+// Implementations are invoked under Config.ContextTimeout (default 500 ms) with
+// fail-open fallback to 0.
+type TaskBudgetProvider interface {
+	DefaultTaskBudget(ctx context.Context, scope Scope) float64
+}
+
 // Surface configures host identity, knowledge, formatting, models, quotas,
 // advisory context providers, durable turn observers, built-in skills,
 // extensions, and optional host hooks.
@@ -357,6 +365,7 @@ type Surface struct {
 	Extensions          []Extension
 	PermissionEvaluator PermissionEvaluator
 	TaskPauseHook       TaskPauseHook
+	TaskBudgetProvider  TaskBudgetProvider
 	UploadInspector     UploadInspector
 	ResultStore         ResultStore
 }

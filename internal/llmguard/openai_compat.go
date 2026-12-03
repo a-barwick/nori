@@ -120,13 +120,14 @@ func (c *OpenAICompatClient) BaseURL() string {
 }
 
 type openAIRequest struct {
-	Model         string               `json:"model"`
-	Messages      []openAIMessage      `json:"messages"`
-	Tools         []openAITool         `json:"tools,omitempty"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	MaxTokens     int                  `json:"max_tokens,omitempty"`
-	Stream        bool                 `json:"stream,omitempty"`
-	StreamOptions *openAIStreamOptions `json:"stream_options,omitempty"`
+	Model           string               `json:"model"`
+	Messages        []openAIMessage      `json:"messages"`
+	Tools           []openAITool         `json:"tools,omitempty"`
+	Temperature     *float64             `json:"temperature,omitempty"`
+	MaxTokens       int                  `json:"max_tokens,omitempty"`
+	ReasoningEffort string               `json:"reasoning_effort,omitempty"`
+	Stream          bool                 `json:"stream,omitempty"`
+	StreamOptions   *openAIStreamOptions `json:"stream_options,omitempty"`
 }
 
 type openAIStreamOptions struct {
@@ -216,13 +217,22 @@ func (c *OpenAICompatClient) Complete(
 		model = c.defaultModel
 	}
 
+	effort := sanitizeReasoningEffort(req.ReasoningEffort)
+	if effort == "off" {
+		effort = ""
+	}
+	temp := req.Temperature
+	if effort != "" {
+		temp = nil
+	}
 	wireReq := openAIRequest{
-		Model:       model,
-		Messages:    encodeMessages(req.Messages),
-		Tools:       encodeTools(SortToolSpecs(req.Tools)),
-		Temperature: req.Temperature,
-		MaxTokens:   req.MaxOutputTokens,
-		Stream:      req.Stream,
+		Model:           model,
+		Messages:        encodeMessages(req.Messages),
+		Tools:           encodeTools(SortToolSpecs(req.Tools)),
+		Temperature:     temp,
+		MaxTokens:       req.MaxOutputTokens,
+		ReasoningEffort: effort,
+		Stream:          req.Stream,
 	}
 	if req.Stream {
 		wireReq.StreamOptions = &openAIStreamOptions{IncludeUsage: true}

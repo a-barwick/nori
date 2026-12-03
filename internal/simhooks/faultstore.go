@@ -199,6 +199,11 @@ func (f *FaultStore) DeleteNamespace(ctx context.Context, scope nori.Scope) erro
 	return f.inner.DeleteNamespace(ctx, scope)
 }
 
+// ResetNamespaceData forwards directly to the underlying store.
+func (f *FaultStore) ResetNamespaceData(ctx context.Context, scope nori.Scope) error {
+	return f.inner.ResetNamespaceData(ctx, scope)
+}
+
 // Close forwards directly to the underlying store.
 func (f *FaultStore) Close() error {
 	return f.inner.Close()

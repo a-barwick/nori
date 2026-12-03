@@ -379,14 +379,31 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 	promptTask := redactTaskForPrompt(tr, tombstones)
 	promptHistory := redactChatHistory(st.History, tombstones, tr.Request, tr.Origin.InputID)
 
+	stepNow := r.now()
+	advisory := r.resolveAdvisoryContext(ctx, nori.ContextRequest{
+		Scope:    taskScope,
+		Audience: taskScope.EffectiveAudience(),
+		Input: nori.Input{
+			ID:          tr.Origin.InputID,
+			Kind:        "task",
+			ActorID:     tr.Origin.ActorID,
+			ActorName:   tr.Origin.ActorName,
+			Text:        promptTask.Request,
+			Attachments: cloneAttachments(promptTask.Attachments),
+			CreatedAt:   tr.CreatedAt,
+		},
+		Now: stepNow,
+	})
+
 	msgs := prompts.BuildTaskMessages(prompts.TaskPromptInput{
 		Surface:           r.cfg.Surface,
 		Task:              promptTask,
 		CoreMemories:      coreMemories,
 		Skills:            enabledSkills,
 		CapabilityCatalog: capCatalog,
+		AdvisoryContext:   advisory,
 		History:           promptHistory,
-		Now:               r.now(),
+		Now:               stepNow,
 	})
 
 	resolved, err := r.cfg.Surface.ModelResolver.ResolveModel(ctx, nori.ModelTarget{
@@ -2546,4 +2563,81 @@ func appendValidParts(dst []json.RawMessage, parts []json.RawMessage) []json.Raw
 		dst = append(dst, cp)
 	}
 	return dst
+}
+
+func (r *Runner) resolveAdvisoryContext(ctx context.Context, req nori.ContextRequest) map[string]json.RawMessage {
+	providers := r.cfg.Surface.ContextProviders
+	if len(providers) == 0 {
+		return nil
+	}
+
+	timeout := r.cfg.ContextTimeout
+	if timeout <= 0 {
+		timeout = defaultContextTimeout
+	}
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	type result struct {
+		name string
+		raw  json.RawMessage
+		ok   bool
+	}
+	ch := make(chan result, len(providers))
+
+	for _, p := range providers {
+		if p == nil {
+			ch <- result{}
+			continue
+		}
+		go func(prov nori.ContextProvider) {
+			var res result
+			defer func() {
+				if rec := recover(); rec != nil {
+					res.ok = false
+				}
+				ch <- res
+			}()
+			res.name = prov.Name()
+			raw, err := prov.Provide(pCtx, req)
+			if err != nil || len(raw) == 0 || len(raw) > 64<<10 || !json.Valid(raw) {
+				return
+			}
+			cp := make(json.RawMessage, len(raw))
+			copy(cp, raw)
+			res.raw = cp
+			res.ok = true
+		}(p)
+	}
+
+	advisory := make(map[string]json.RawMessage)
+	received := 0
+	for received < len(providers) {
+		select {
+		case res := <-ch:
+			received++
+			if res.ok && res.name != "" {
+				advisory[res.name] = res.raw
+			}
+		case <-pCtx.Done():
+			// Drain any results that already arrived before returning fail-open.
+			for {
+				select {
+				case res := <-ch:
+					if res.ok && res.name != "" {
+						advisory[res.name] = res.raw
+					}
+				default:
+					if len(advisory) == 0 {
+						return nil
+					}
+					return advisory
+				}
+			}
+		}
+	}
+	if len(advisory) == 0 {
+		return nil
+	}
+	return advisory
 }

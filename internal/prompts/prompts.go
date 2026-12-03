@@ -164,6 +164,7 @@ type TaskPromptInput struct {
 	CoreMemories      []nori.CoreMemory
 	Skills            []nori.Skill
 	CapabilityCatalog []CapabilityCatalogEntry
+	AdvisoryContext   map[string]json.RawMessage
 	History           []nori.ChatMessage
 	Now               time.Time
 }
@@ -485,18 +486,7 @@ func buildConversationDynamicContext(in ConversationPromptInput, audience nori.A
 	}
 
 	writeEnabledSkillsSection(&b, in.Skills)
-
-	if len(in.AdvisoryContext) > 0 {
-		keys := make([]string, 0, len(in.AdvisoryContext))
-		for k := range in.AdvisoryContext {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		b.WriteString("\n## Advisory Context\n")
-		for _, k := range keys {
-			fmt.Fprintf(&b, "- %s: %s\n", k, canonicalizeJSON(in.AdvisoryContext[k]))
-		}
-	}
+	writeAdvisoryContextSection(&b, in.AdvisoryContext)
 
 	return strings.TrimRight(b.String(), "\n")
 }
@@ -577,7 +567,23 @@ func buildTaskDynamicContext(in TaskPromptInput, audience nori.Audience) string 
 			}
 		}
 	}
+	writeAdvisoryContextSection(&b, in.AdvisoryContext)
 	return strings.TrimRight(b.String(), "\n")
+}
+
+func writeAdvisoryContextSection(b *strings.Builder, advisory map[string]json.RawMessage) {
+	if len(advisory) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(advisory))
+	for k := range advisory {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	b.WriteString("\n## Advisory Context\n")
+	for _, k := range keys {
+		fmt.Fprintf(b, "- %s: %s\n", k, canonicalizeJSON(advisory[k]))
+	}
 }
 
 func writeEnabledSkillsSection(b *strings.Builder, skills []nori.Skill) {

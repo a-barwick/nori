@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -22,9 +23,10 @@ import (
 )
 
 const (
-	defaultLeaseTTL = 30 * time.Second
-	defaultMaxSteps = 12
-	maxTaskTitleLen = 160
+	defaultLeaseTTL       = 30 * time.Second
+	defaultMaxSteps       = 12
+	defaultContextTimeout = 500 * time.Millisecond
+	maxTaskTitleLen       = 160
 
 	// kindTaskState stores companion durable step history and paused tool
 	// invocation state for a TaskRun inside nori_records.
@@ -33,17 +35,18 @@ const (
 
 // Config configures the durable background TaskRunner.
 type Config struct {
-	Store       store.Store
-	Guard       *llmguard.Guard
-	Memory      *memory.Service
-	Skills      *skills.Service
-	Permissions *permissions.Service
-	Extensions  *extensions.Registry
-	Surface     nori.Surface
-	Clock       func() time.Time
-	IDGen       func() string
-	LeaseTTL    time.Duration
-	MaxSteps    int
+	Store          store.Store
+	Guard          *llmguard.Guard
+	Memory         *memory.Service
+	Skills         *skills.Service
+	Permissions    *permissions.Service
+	Extensions     *extensions.Registry
+	Surface        nori.Surface
+	Clock          func() time.Time
+	IDGen          func() string
+	LeaseTTL       time.Duration
+	MaxSteps       int
+	ContextTimeout time.Duration
 }
 
 // Runner executes background TaskRuns step-by-step under per-task distributed
@@ -67,6 +70,9 @@ func NewRunner(cfg Config) *Runner {
 	}
 	if cfg.MaxSteps <= 0 {
 		cfg.MaxSteps = defaultMaxSteps
+	}
+	if cfg.ContextTimeout <= 0 {
+		cfg.ContextTimeout = defaultContextTimeout
 	}
 	if cfg.Extensions == nil {
 		cfg.Extensions = extensions.NewRegistry(cfg.Surface.Extensions...)
@@ -191,6 +197,19 @@ func (r *Runner) Dispatch(
 		originActorName = scope.ActorName
 	}
 
+	budgetUSD := args.BudgetUSD
+	if math.IsNaN(budgetUSD) || math.IsInf(budgetUSD, 0) || budgetUSD <= 0 {
+		budgetScope := scope
+		budgetScope.ConversationID = originConvID
+		budgetScope.ActorID = originActorID
+		budgetScope.ActorName = originActorName
+		budgetScope.Audience = audience
+		budgetUSD = r.resolveDefaultTaskBudget(ctx, budgetScope)
+		if err := ctx.Err(); err != nil {
+			return nori.TaskRun{}, err
+		}
+	}
+
 	tr := nori.TaskRun{
 		ID:               taskID,
 		Title:            truncateTaskTitle(args.Title),
@@ -211,7 +230,7 @@ func (r *Runner) Dispatch(
 		Status:      nori.TaskQueued,
 		Step:        0,
 		Revision:    1,
-		BudgetUSD:   args.BudgetUSD,
+		BudgetUSD:   budgetUSD,
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
@@ -238,6 +257,49 @@ func (r *Runner) Dispatch(
 	}
 
 	return tr, nil
+}
+
+func (r *Runner) resolveDefaultTaskBudget(ctx context.Context, scope nori.Scope) float64 {
+	prov := r.cfg.Surface.TaskBudgetProvider
+	if prov == nil {
+		return 0
+	}
+	timeout := r.cfg.ContextTimeout
+	if timeout <= 0 {
+		timeout = defaultContextTimeout
+	}
+	pCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	ch := make(chan float64, 1)
+	go func() {
+		var budget float64
+		defer func() {
+			if rec := recover(); rec != nil {
+				budget = 0
+			}
+			ch <- budget
+		}()
+		budget = prov.DefaultTaskBudget(pCtx, scope)
+	}()
+
+	select {
+	case v := <-ch:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0
+		}
+		return v
+	case <-pCtx.Done():
+		select {
+		case v := <-ch:
+			if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+				return 0
+			}
+			return v
+		default:
+			return 0
+		}
+	}
 }
 
 // Steer enqueues a CmdSteer command onto a non-terminal TaskRun with CAS and

@@ -315,6 +315,23 @@ func (s *Store) DeleteNamespace(ctx context.Context, scope nori.Scope) error {
 	})
 }
 
+// ResetNamespaceData deletes records, leases, wakes, outbox entries, and events
+// for scope.NamespaceID while strictly preserving usage ledger rows, quota
+// buckets, and quota reservations. Requires scope.IsAdmin == true.
+func (s *Store) ResetNamespaceData(ctx context.Context, scope nori.Scope) error {
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if !scope.IsAdmin {
+		return nori.ErrUnauthorized
+	}
+	return s.WithTx(ctx, scope, func(tx store.Tx) error {
+		pgt := tx.(*pgStoreTx)
+		_, err := pgt.tx.Exec(ctx, `SELECT nori_reset_namespace_data($1)`, scope.NamespaceID)
+		return mapPgError(err)
+	})
+}
+
 type pgStoreTx struct {
 	tx    pgx.Tx
 	scope nori.Scope

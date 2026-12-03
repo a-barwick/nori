@@ -49,6 +49,7 @@ type ModelRequest struct {
 	Tools           []ToolSpec        `json:"tools,omitempty"`
 	Temperature     *float64          `json:"temperature,omitempty"`
 	MaxOutputTokens int               `json:"max_output_tokens,omitempty"`
+	ReasoningEffort string            `json:"reasoning_effort,omitempty"`
 	Stream          bool              `json:"stream,omitempty"`
 	Metadata        map[string]string `json:"metadata,omitempty"`
 }
@@ -110,11 +111,12 @@ type ModelTarget struct {
 // ResolvedModel is returned by the host's ModelResolver so nori stays free of
 // consumer billing plans and key-storage logic.
 type ResolvedModel struct {
-	Client        ModelClient   `json:"-"`
-	Provider      string        `json:"provider"`
-	Model         string        `json:"model"`
-	BillingSource BillingSource `json:"billing_source"`
-	RatePolicy    RatePolicy    `json:"rate_policy"`
-	EndpointURL   string        `json:"endpoint_url,omitempty"`
-	Credentials   []string      `json:"-"`
+	Client          ModelClient   `json:"-"`
+	Provider        string        `json:"provider"`
+	Model           string        `json:"model"`
+	ReasoningEffort string        `json:"reasoning_effort,omitempty"`
+	BillingSource   BillingSource `json:"billing_source"`
+	RatePolicy      RatePolicy    `json:"rate_policy"`
+	EndpointURL     string        `json:"endpoint_url,omitempty"`
+	Credentials     []string      `json:"-"`
 }

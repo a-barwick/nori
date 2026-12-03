@@ -108,6 +108,11 @@ type Store interface {
 	// Requires scope.IsAdmin == true.
 	DeleteNamespace(ctx context.Context, scope nori.Scope) error
 
+	// ResetNamespaceData deletes records, leases, wakes, outbox entries, and events
+	// for scope.NamespaceID while strictly preserving usage ledger rows, quota
+	// buckets, and quota reservations. Requires scope.IsAdmin == true.
+	ResetNamespaceData(ctx context.Context, scope nori.Scope) error
+
 	// Close releases underlying connections and background listeners.
 	Close() error
 }

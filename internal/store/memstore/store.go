@@ -430,6 +430,56 @@ func (s *Store) DeleteNamespace(ctx context.Context, scope nori.Scope) error {
 	return nil
 }
 
+// ResetNamespaceData deletes records, leases, wakes, outbox entries, and events
+// for scope.NamespaceID while strictly preserving usage ledger rows, quota
+// buckets, and quota reservations. Requires scope.IsAdmin == true.
+func (s *Store) ResetNamespaceData(ctx context.Context, scope nori.Scope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := scope.Validate(); err != nil {
+		return err
+	}
+	if !scope.IsAdmin {
+		return nori.ErrUnauthorized
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+
+	ns := scope.NamespaceID
+	for k := range s.data.records {
+		if k.namespaceID == ns {
+			delete(s.data.records, k)
+		}
+	}
+	for k := range s.data.leases {
+		if k.namespaceID == ns {
+			delete(s.data.leases, k)
+		}
+	}
+	for k := range s.data.wakes {
+		if k.namespaceID == ns {
+			delete(s.data.wakes, k)
+		}
+	}
+	for k := range s.data.outbox {
+		if k.namespaceID == ns {
+			delete(s.data.outbox, k)
+		}
+	}
+	for k := range s.data.events {
+		if k.namespaceID == ns {
+			delete(s.data.events, k)
+		}
+	}
+
+	return nil
+}
+
 // Close shuts down the store and closes all active event subscriber channels.
 func (s *Store) Close() error {
 	s.mu.Lock()

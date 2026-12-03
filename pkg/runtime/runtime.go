@@ -765,6 +765,13 @@ func (r *Runtime) DeleteNamespace(ctx context.Context, scope nori.Scope) error {
 	return r.store.DeleteNamespace(ctx, scope)
 }
 
+// ResetNamespaceData wipes records, leases, wakes, outbox entries, and events
+// for scope.NamespaceID while strictly preserving usage ledger rows, quota
+// buckets, and quota reservations. Requires scope.IsAdmin == true.
+func (r *Runtime) ResetNamespaceData(ctx context.Context, scope nori.Scope) error {
+	return r.store.ResetNamespaceData(ctx, scope)
+}
+
 // Close flushes and shuts down optional telemetry exporters owned by this Runtime.
 func (r *Runtime) Close() error {
 	if r == nil || r.shutdownTracer == nil {

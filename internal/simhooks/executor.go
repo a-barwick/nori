@@ -141,17 +141,18 @@ func NewDeterministicExecutor(cfg ExecutorConfig) *DeterministicExecutor {
 	})
 
 	taskRunner := task.NewRunner(task.Config{
-		Store:       faultSt,
-		Guard:       guard,
-		Memory:      memSvc,
-		Skills:      skillSvc,
-		Permissions: permSvc,
-		Extensions:  extReg,
-		Surface:     surface,
-		Clock:       clock.Now,
-		IDGen:       idGen,
-		LeaseTTL:    leaseTTL,
-		MaxSteps:    maxTaskSteps,
+		Store:          faultSt,
+		Guard:          guard,
+		Memory:         memSvc,
+		Skills:         skillSvc,
+		Permissions:    permSvc,
+		Extensions:     extReg,
+		Surface:        surface,
+		Clock:          clock.Now,
+		IDGen:          idGen,
+		LeaseTTL:       leaseTTL,
+		MaxSteps:       maxTaskSteps,
+		ContextTimeout: contextTimeout,
 	})
 	convRunner.SetTaskCommandHandler(taskRunner)
 

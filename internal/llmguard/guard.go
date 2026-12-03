@@ -178,6 +178,10 @@ func (g *Guard) Execute(
 	if req.Model == "" && resolved.Model != "" {
 		req.Model = resolved.Model
 	}
+	req.ReasoningEffort = sanitizeReasoningEffort(req.ReasoningEffort)
+	if req.ReasoningEffort == "" {
+		req.ReasoningEffort = sanitizeReasoningEffort(resolved.ReasoningEffort)
+	}
 
 	provider := resolved.Provider
 	model := req.Model
@@ -507,6 +511,7 @@ type fingerprintPayload struct {
 	Scope           string             `json:"scope"`
 	Provider        string             `json:"provider"`
 	Model           string             `json:"model"`
+	ReasoningEffort string             `json:"reasoning_effort,omitempty"`
 	Messages        []nori.ChatMessage `json:"messages"`
 	Tools           []nori.ToolSpec    `json:"tools"`
 	Temperature     *float64           `json:"temperature,omitempty"`
@@ -521,6 +526,7 @@ func fingerprintRequest(scope nori.Scope, provider, model string, req nori.Model
 		Scope:           req.Scope,
 		Provider:        provider,
 		Model:           model,
+		ReasoningEffort: req.ReasoningEffort,
 		Messages:        req.Messages,
 		Tools:           req.Tools,
 		Temperature:     req.Temperature,
@@ -528,8 +534,27 @@ func fingerprintRequest(scope nori.Scope, provider, model string, req nori.Model
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		raw = []byte(scope.NamespaceID + "|" + scope.AgentID + "|" + provider + "|" + model)
+		raw = []byte(scope.NamespaceID + "\x00" + scope.AgentID + "\x00" + provider + "\x00" + model + "\x00" + req.ReasoningEffort)
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), len(raw)
+}
+
+func sanitizeReasoningEffort(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "off", "none":
+		return "off"
+	case "minimal":
+		return "minimal"
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh", "max":
+		return "xhigh"
+	default:
+		return ""
+	}
 }
