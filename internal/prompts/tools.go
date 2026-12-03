@@ -120,6 +120,21 @@ func TaskCoreTools() []nori.ToolSpec {
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string","description":"Optional conversation ID; defaults to the task's origin conversation."},"limit":{"type":"integer","description":"Optional max recent messages when message_id is omitted (1-50, default 20)."},"message_id":{"type":"string","description":"Optional message_id or input_id from conversation_find or summaries."}}}`),
 		},
 		{
+			Name:        "memory_get",
+			Description: "Fetch visible Core Memories (optionally a specific memory_id), a YYYY-MM-DD Daily Log (optionally a specific entry_id), or Working Memory respecting audience visibility.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string","description":"Optional conversation_id when target='working'; defaults to the task's origin conversation."},"date":{"type":"string","description":"Date in YYYY-MM-DD format when target='daily_log' or 'log'."},"entry_id":{"type":"string","description":"Optional daily log entry_id to fetch on the specified date."},"memory_id":{"type":"string","description":"Optional specific Core Memory ID when target='core'."},"target":{"type":"string","enum":["core","daily_log","log","working"],"description":"Memory layer to read: 'core', 'daily_log' (alias 'log'), or 'working'."}},"required":["target"]}`),
+		},
+		{
+			Name:        "memory_read",
+			Description: "Inspect visible Core Memories and current conversation Working Memory respecting audience visibility.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"conversation_id":{"type":"string","description":"Optional conversation_id for Working Memory; defaults to the task's origin conversation."}}}`),
+		},
+		{
+			Name:        "memory_search",
+			Description: "Search visible Core Memory, Daily Logs, and Working Memory by keywords or phrase respecting audience visibility.",
+			Parameters:  json.RawMessage(`{"type":"object","properties":{"layer":{"type":"string","enum":["all","core","daily_log","log","working"],"description":"Optional memory layer filter (default 'all')."},"limit":{"type":"integer","description":"Optional max matches (1-25, default 10)."},"query":{"type":"string","description":"Keywords or phrase to search (1-400 bytes)."}},"required":["query"]}`),
+		},
+		{
 			Name:        "operation_read",
 			Description: "Read the full persisted record and output of an earlier tool call by its operation_id (idempotency key or call_id), with optional byte paging.",
 			Parameters:  json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer","description":"Optional byte limit per page (up to 32768, default 16384)."},"offset":{"type":"integer","description":"Optional byte offset for paging large outputs (default 0)."},"operation_id":{"type":"string","description":"Exact operation_id or call_id of the earlier tool call."}},"required":["operation_id"]}`),

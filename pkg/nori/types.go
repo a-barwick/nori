@@ -135,6 +135,22 @@ type Turn struct {
 	SettledAt          *time.Time        `json:"settled_at,omitempty"`
 }
 
+// Memory budget and layer constants shared across the engine and host surfaces.
+const (
+	// MaxCoreMemoryBytes caps total Core Memory content bytes per agent.
+	MaxCoreMemoryBytes = 24 * 1024
+	// MaxSingleMemoryBytes caps the byte size of a single Core Memory or Daily Log entry.
+	MaxSingleMemoryBytes = 2000
+	// MaxWorkingMemoryBytes caps the total byte size of Working Memory gist and items per conversation.
+	MaxWorkingMemoryBytes = 16 * 1024
+	// ForgottenRedactionPlaceholder replaces forgotten clauses in chat history at prompt-build time.
+	ForgottenRedactionPlaceholder = "[forgotten at user's request]"
+
+	MemoryLayerCore     = "core"
+	MemoryLayerDailyLog = "daily_log"
+	MemoryLayerWorking  = "working"
+)
+
 // CoreMemory is Layer 1 durable memory with audience-safe provenance and
 // optimistic revision concurrency control.
 type CoreMemory struct {
@@ -163,11 +179,14 @@ type DailyLogEntry struct {
 	Visibility    Visibility `json:"visibility"`
 	SourceActorID string     `json:"source_actor_id,omitempty"`
 	Section       string     `json:"section"` // "Decisions", "Context", "Completed Work"
+	About         string     `json:"about,omitempty"`
 	Content       string     `json:"content"`
 	Quote         string     `json:"quote,omitempty"`
 	SourceInputID string     `json:"source_input_id,omitempty"`
 	SourceTaskID  string     `json:"source_task_id,omitempty"`
+	Revision      int64      `json:"revision,omitempty"`
 	CreatedAt     time.Time  `json:"created_at"`
+	UpdatedAt     time.Time  `json:"updated_at,omitempty"`
 }
 
 // WorkingSummaryItem preserves a verbatim user quote inside Working Memory.
@@ -187,9 +206,59 @@ type WorkingMemory struct {
 	ConversationID    string               `json:"conversation_id"`
 	Gist              string               `json:"gist"`
 	Items             []WorkingSummaryItem `json:"items,omitempty"`
+	DismissedItemIDs  []string             `json:"dismissed_item_ids,omitempty"`
 	LastCompactedTurn string               `json:"last_compacted_turn,omitempty"`
+	ByteSize          int                  `json:"byte_size,omitempty"`
+	MaxBytes          int                  `json:"max_bytes,omitempty"`
+	CoreBytes         int                  `json:"core_bytes,omitempty"`
+	CoreBudgetBytes   int                  `json:"core_budget_bytes,omitempty"`
 	Revision          int64                `json:"revision"`
 	UpdatedAt         time.Time            `json:"updated_at"`
+}
+
+// MemoryTombstone records a durable suppression signature for a forgotten
+// Core Memory or Daily Log entry so forgotten facts are scrubbed across
+// memory layers, redacted at prompt-build time, and never resurrected.
+type MemoryTombstone struct {
+	ID             string     `json:"id"`
+	NamespaceID    string     `json:"namespace_id"`
+	AgentID        string     `json:"agent_id"`
+	Visibility     Visibility `json:"visibility"`
+	SourceActorID  string     `json:"source_actor_id,omitempty"`
+	MemoryID       string     `json:"memory_id,omitempty"`
+	LogDate        string     `json:"log_date,omitempty"`
+	LogEntryID     string     `json:"log_entry_id,omitempty"`
+	SourceInputID  string     `json:"source_input_id,omitempty"`
+	SourceLayer    string     `json:"source_layer,omitempty"` // "core" or "daily_log"
+	About          string     `json:"about,omitempty"`
+	TextHash       string     `json:"text_hash"`
+	Tokens         []string   `json:"tokens,omitempty"`
+	SpecificTokens []string   `json:"specific_tokens,omitempty"`
+	Phrases        []string   `json:"phrases,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+}
+
+// MemorySearchHit represents a single audience-safe match returned by SearchMemories.
+type MemorySearchHit struct {
+	Layer          string     `json:"layer"` // "core", "daily_log", or "working"
+	ID             string     `json:"id"`
+	MemoryID       string     `json:"memory_id,omitempty"`
+	Date           string     `json:"date,omitempty"`
+	EntryID        string     `json:"entry_id,omitempty"`
+	ConversationID string     `json:"conversation_id,omitempty"`
+	ItemID         string     `json:"item_id,omitempty"`
+	About          string     `json:"about,omitempty"`
+	Section        string     `json:"section,omitempty"`
+	Content        string     `json:"content"`
+	Snippet        string     `json:"snippet"`
+	Pinned         bool       `json:"pinned,omitempty"`
+	Visibility     Visibility `json:"visibility,omitempty"`
+	SourceActorID  string     `json:"source_actor_id,omitempty"`
+	SourceInputID  string     `json:"source_input_id,omitempty"`
+	SourceTaskID   string     `json:"source_task_id,omitempty"`
+	Score          float64    `json:"score"`
+	CreatedAt      time.Time  `json:"created_at,omitempty"`
+	UpdatedAt      time.Time  `json:"updated_at,omitempty"`
 }
 
 // TaskStatus tracks the lifecycle of a background task run.

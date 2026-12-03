@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -132,6 +133,27 @@ type RememberRequest struct {
 	ReplacesID       string
 	Quote            string
 	SourceInputID    string
+	Pinned           bool
+	SetPinned        *bool // optional explicit tri-state; when non-nil overrides Pinned (honoring false to unpin)
+	ExpectedRevision int64
+}
+
+// UpdateCoreMemoryRequest describes a revision-checked in-place edit of a Core Memory.
+type UpdateCoreMemoryRequest struct {
+	Content          string
+	About            string
+	Section          string
+	ClearSection     bool
+	Pinned           *bool
+	ExpectedRevision int64
+}
+
+// PromoteMemoryRequest optionally overrides fields when promoting a Daily Log
+// entry or Working Memory item into Core Memory.
+type PromoteMemoryRequest struct {
+	Content          string
+	About            string
+	Section          string
 	Pinned           bool
 	ExpectedRevision int64
 }
@@ -373,6 +395,11 @@ func (r *Runtime) DrainOutbox(ctx context.Context, scope nori.Scope) (int, error
 
 // Remember persists or revision-checks a Core Memory entry with audience-safe visibility.
 func (r *Runtime) Remember(ctx context.Context, scope nori.Scope, audience nori.Audience, req RememberRequest) (nori.CoreMemory, error) {
+	pinned := req.SetPinned
+	if pinned == nil && req.Pinned {
+		t := true
+		pinned = &t
+	}
 	return r.memory.Remember(ctx, scope, audience, memory.RememberRequest{
 		Content:          req.Content,
 		About:            req.About,
@@ -380,19 +407,62 @@ func (r *Runtime) Remember(ctx context.Context, scope nori.Scope, audience nori.
 		ReplacesID:       req.ReplacesID,
 		Quote:            req.Quote,
 		SourceInputID:    req.SourceInputID,
+		Pinned:           pinned,
+		ExpectedRevision: req.ExpectedRevision,
+	})
+}
+
+// GetCoreMemory loads a single audience-visible Core Memory entry by ID.
+func (r *Runtime) GetCoreMemory(ctx context.Context, scope nori.Scope, audience nori.Audience, memoryID string) (nori.CoreMemory, error) {
+	return r.memory.GetCoreMemory(ctx, scope, audience, memoryID)
+}
+
+// UpdateCoreMemory edits an existing Core Memory entry with optimistic revision
+// checking while preserving visibility boundaries.
+func (r *Runtime) UpdateCoreMemory(ctx context.Context, scope nori.Scope, audience nori.Audience, memoryID string, req UpdateCoreMemoryRequest) (nori.CoreMemory, error) {
+	return r.memory.UpdateCoreMemory(ctx, scope, audience, memoryID, memory.UpdateCoreMemoryRequest{
+		Content:          req.Content,
+		About:            req.About,
+		Section:          req.Section,
+		ClearSection:     req.ClearSection,
 		Pinned:           req.Pinned,
 		ExpectedRevision: req.ExpectedRevision,
 	})
 }
 
-// Forget removes a Core Memory entry when authorized by provenance or admin role.
+// SetCoreMemoryPinned explicitly pins or unpins a Core Memory entry with optional
+// optimistic revision checking (when expectedRevision > 0).
+func (r *Runtime) SetCoreMemoryPinned(ctx context.Context, scope nori.Scope, memoryID string, pinned bool, expectedRevision int64) (nori.CoreMemory, error) {
+	return r.memory.SetCoreMemoryPinned(ctx, scope, memoryID, pinned, expectedRevision)
+}
+
+// Forget removes a Core Memory entry when authorized by provenance or admin role,
+// atomically persisting a durable MemoryTombstone and cascading redaction across
+// Daily Logs and Working Memory.
 func (r *Runtime) Forget(ctx context.Context, scope nori.Scope, memoryID string) error {
 	return r.memory.Forget(ctx, scope, memoryID)
+}
+
+// ForgetCoreMemory removes a Core Memory entry with optional optimistic revision
+// checking (when expectedRevision > 0) and performs cascade tombstone redaction.
+func (r *Runtime) ForgetCoreMemory(ctx context.Context, scope nori.Scope, memoryID string, expectedRevision int64) error {
+	return r.memory.ForgetCoreMemory(ctx, scope, memoryID, expectedRevision)
+}
+
+// DemoteCoreMemory moves a Core Memory entry down into today's Daily Log and
+// deletes the Core Memory entry without creating a forget tombstone.
+func (r *Runtime) DemoteCoreMemory(ctx context.Context, scope nori.Scope, audience nori.Audience, memoryID string) (nori.DailyLogEntry, error) {
+	return r.memory.DemoteCoreMemory(ctx, scope, audience, memoryID)
 }
 
 // ListCoreMemories returns audience-visible Core Memories in deterministic ID order.
 func (r *Runtime) ListCoreMemories(ctx context.Context, scope nori.Scope, audience nori.Audience) ([]nori.CoreMemory, error) {
 	return r.memory.ListCoreMemories(ctx, scope, audience)
+}
+
+// ListMemoryTombstones returns audience-visible durable MemoryTombstone records.
+func (r *Runtime) ListMemoryTombstones(ctx context.Context, scope nori.Scope, audience nori.Audience) ([]nori.MemoryTombstone, error) {
+	return r.memory.ListMemoryTombstones(ctx, scope, audience)
 }
 
 // AppendDailyLog appends an audience-scoped episodic Daily Log entry.
@@ -405,9 +475,63 @@ func (r *Runtime) ListDailyLogs(ctx context.Context, scope nori.Scope, audience 
 	return r.memory.ListDailyLogs(ctx, scope, audience, fromDate, toDate, limit)
 }
 
+// GetDailyLogsByDate returns all audience-visible Daily Log entries for the exact YYYY-MM-DD date.
+func (r *Runtime) GetDailyLogsByDate(ctx context.Context, scope nori.Scope, audience nori.Audience, date string) ([]nori.DailyLogEntry, error) {
+	return r.memory.GetDailyLogsByDate(ctx, scope, audience, date)
+}
+
+// ForgetDailyLogEntry deletes a Daily Log entry when authorized, atomically
+// persisting a durable MemoryTombstone and cascading redaction across Daily Logs
+// and Working Memory.
+func (r *Runtime) ForgetDailyLogEntry(ctx context.Context, scope nori.Scope, date, entryID string) error {
+	return r.memory.ForgetDailyLogEntry(ctx, scope, date, entryID)
+}
+
+// PromoteDailyLogEntry promotes a Daily Log entry into Core Memory while
+// strictly preserving visibility boundaries.
+func (r *Runtime) PromoteDailyLogEntry(ctx context.Context, scope nori.Scope, audience nori.Audience, date, entryID string, req PromoteMemoryRequest) (nori.CoreMemory, error) {
+	return r.memory.PromoteDailyLogEntry(ctx, scope, audience, date, entryID, memory.PromoteMemoryRequest{
+		Content:          req.Content,
+		About:            req.About,
+		Section:          req.Section,
+		Pinned:           req.Pinned,
+		ExpectedRevision: req.ExpectedRevision,
+	})
+}
+
 // GetWorkingMemory returns the current rolling compaction Working Memory for conversationID.
 func (r *Runtime) GetWorkingMemory(ctx context.Context, scope nori.Scope, conversationID string) (*nori.WorkingMemory, error) {
 	return r.memory.GetWorkingMemory(ctx, scope, conversationID)
+}
+
+// SaveWorkingMemory persists Layer 3 Working Memory enforcing MaxWorkingMemoryBytes
+// and optimistic revision CAS when expectedRevision > 0.
+func (r *Runtime) SaveWorkingMemory(ctx context.Context, scope nori.Scope, wm nori.WorkingMemory, expectedRevision int64) (nori.WorkingMemory, error) {
+	return r.memory.SaveWorkingMemory(ctx, scope, wm, expectedRevision)
+}
+
+// DismissWorkingMemoryItem removes itemID from Working Memory and records it in
+// DismissedItemIDs with optimistic CAS when expectedRevision > 0.
+func (r *Runtime) DismissWorkingMemoryItem(ctx context.Context, scope nori.Scope, conversationID, itemID string, expectedRevision int64) (nori.WorkingMemory, error) {
+	return r.memory.DismissWorkingMemoryItem(ctx, scope, conversationID, itemID, expectedRevision)
+}
+
+// PromoteWorkingMemoryItem atomically promotes a Working Memory item into Core
+// Memory and updates Working Memory.
+func (r *Runtime) PromoteWorkingMemoryItem(ctx context.Context, scope nori.Scope, audience nori.Audience, conversationID, itemID string, req PromoteMemoryRequest) (nori.CoreMemory, nori.WorkingMemory, error) {
+	return r.memory.PromoteWorkingMemoryItem(ctx, scope, audience, conversationID, itemID, memory.PromoteMemoryRequest{
+		Content:          req.Content,
+		About:            req.About,
+		Section:          req.Section,
+		Pinned:           req.Pinned,
+		ExpectedRevision: req.ExpectedRevision,
+	})
+}
+
+// SearchMemories performs an audience-safe search across Core Memory, Daily Logs,
+// and Working Memory layers ("", "all", "core", "daily_log", "working").
+func (r *Runtime) SearchMemories(ctx context.Context, scope nori.Scope, audience nori.Audience, query, layer string, limit int) ([]nori.MemorySearchHit, error) {
+	return r.memory.SearchMemories(ctx, scope, audience, query, layer, limit)
 }
 
 // CompactConversation runs pre-compaction extraction and working memory update under
@@ -501,6 +625,65 @@ func (r *Runtime) ResetSkill(ctx context.Context, scope nori.Scope, slug string)
 // GetTask loads a TaskRun by ID.
 func (r *Runtime) GetTask(ctx context.Context, scope nori.Scope, taskID string) (nori.TaskRun, error) {
 	return r.tasks.GetTask(ctx, scope, taskID)
+}
+
+// DispatchTask atomically creates and queues a background TaskRun in scope,
+// emits a task.created event, and schedules a wake on the task's lane.
+func (r *Runtime) DispatchTask(
+	ctx context.Context,
+	scope nori.Scope,
+	audience nori.Audience,
+	title string,
+	request string,
+	budgetUSD float64,
+) (nori.TaskRun, error) {
+	if err := scope.Validate(); err != nil {
+		return nori.TaskRun{}, err
+	}
+	if budgetUSD < 0 {
+		return nori.TaskRun{}, fmt.Errorf("%w: budget_usd must be non-negative", nori.ErrInvalidID)
+	}
+	if audience == "" {
+		audience = scope.EffectiveAudience()
+	}
+	if !audience.Valid() {
+		return nori.TaskRun{}, fmt.Errorf("%w: audience %q", nori.ErrInvalidID, audience)
+	}
+	txScope := scope
+	txScope.Audience = audience
+	if audience == nori.AudienceShared {
+		txScope.IsAdmin = false
+	}
+	var tr nori.TaskRun
+	err := r.store.WithTx(ctx, txScope, func(tx store.Tx) error {
+		if scope.ConversationID != "" && !scope.IsAdmin {
+			if rec, gErr := tx.GetRecord(ctx, store.KindConversation, scope.ConversationID); gErr == nil {
+				var conv nori.Conversation
+				if uErr := json.Unmarshal(rec.Payload, &conv); uErr == nil && conv.Audience == nori.AudiencePrivate && conv.OwnerActorID != "" {
+					if audience == nori.AudienceShared || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID {
+						return nori.ErrUnauthorized
+					}
+				}
+			} else if !errors.Is(gErr, nori.ErrNotFound) {
+				return gErr
+			}
+		}
+		var err error
+		tr, err = r.tasks.Dispatch(ctx, tx, txScope, audience, nori.Turn{
+			ConversationID: scope.ConversationID,
+			ActorID:        scope.ActorID,
+			ActorName:      scope.ActorName,
+		}, conversation.DispatchArgs{
+			Title:     title,
+			Request:   request,
+			BudgetUSD: budgetUSD,
+		})
+		return err
+	})
+	if err != nil {
+		return nori.TaskRun{}, err
+	}
+	return tr, nil
 }
 
 // ListTasks returns all TaskRuns for scope in deterministic ascending ID order.
@@ -618,4 +801,17 @@ func BuildConversationPrompt(
 // conversation tool specifications.
 func CoreConversationTools() []nori.ToolSpec {
 	return prompts.ConversationTools()
+}
+
+// RedactForgottenSpans replaces clauses or sentences matching any tombstone with
+// nori.ForgottenRedactionPlaceholder at prompt-build time while preserving
+// unrelated clauses on multi-fact turns.
+func RedactForgottenSpans(text, sourceInputID string, tombstones []nori.MemoryTombstone) (string, bool) {
+	return memory.RedactForgottenSpans(text, sourceInputID, tombstones)
+}
+
+// ScrubForgottenSentences removes sentences or clauses matching any tombstone
+// from prose summaries while preserving unrelated sentences.
+func ScrubForgottenSentences(text string, tombstones []nori.MemoryTombstone) string {
+	return memory.ScrubForgottenSentences(text, tombstones)
 }

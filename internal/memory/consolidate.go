@@ -36,7 +36,7 @@ type compactionCoreUpsert struct {
 	ReplacesID       string `json:"replaces_id"`
 	Quote            string `json:"quote"`
 	SourceInputID    string `json:"source_input_id"`
-	Pinned           bool   `json:"pinned"`
+	Pinned           *bool  `json:"pinned,omitempty"`
 	ExpectedRevision int64  `json:"expected_revision"`
 }
 
@@ -72,7 +72,7 @@ type dreamCoreUpsert struct {
 	Content       string          `json:"content"`
 	Quote         string          `json:"quote"`
 	SourceInputID string          `json:"source_input_id"`
-	Pinned        bool            `json:"pinned"`
+	Pinned        *bool           `json:"pinned,omitempty"`
 }
 
 func (u dreamCoreUpsert) replacesTarget() string {
@@ -327,15 +327,35 @@ func (s *Service) CompactConversation(
 	if err != nil {
 		return CompactionResult{}, err
 	}
+	tombstones, err := s.ListMemoryTombstones(ctx, memScope, convAudience)
+	if err != nil {
+		return CompactionResult{}, err
+	}
+
+	turnInputIDs := make(map[string]string, len(unextractedTurns))
+	for _, t := range unextractedTurns {
+		turnInputIDs[t.ID] = t.InputID
+	}
+	promptWorking, _ := ScrubWorkingMemory(prevWorking, tombstones)
+	promptHistory := allMessages
+	if len(tombstones) > 0 && len(allMessages) > 0 {
+		promptHistory = make([]nori.Message, len(allMessages))
+		for i, m := range allMessages {
+			if redacted, changed := RedactForgottenSpans(m.Text, turnInputIDs[m.TurnID], tombstones); changed {
+				m.Text = redacted
+			}
+			promptHistory[i] = m
+		}
+	}
 
 	promptMsgs := prompts.BuildCompactionMessages(
 		memScope,
 		convAudience,
 		s.now(),
 		existingCore,
-		prevWorking,
+		promptWorking,
 		unextractedTurns,
-		allMessages,
+		promptHistory,
 		extractOnly,
 	)
 
@@ -392,6 +412,9 @@ func (s *Service) CompactConversation(
 		if !strings.Contains(g.TrustedText, quote) {
 			continue
 		}
+		if MatchesAnyTombstone(tombstones, "", srcID, up.Content, up.About) {
+			continue
+		}
 		actorID := g.Input.ActorID
 		if actorID == "" {
 			actorID = memScope.ActorID
@@ -405,7 +428,7 @@ func (s *Service) CompactConversation(
 			Audience:       convAudience,
 			IsAdmin:        false,
 		}
-		mem, err := s.Remember(ctx, upsertScope, convAudience, RememberRequest{
+		mem, err := s.rememberInternal(ctx, upsertScope, convAudience, RememberRequest{
 			Content:          up.Content,
 			About:            up.About,
 			Section:          up.Section,
@@ -414,7 +437,7 @@ func (s *Service) CompactConversation(
 			SourceInputID:    srcID,
 			Pinned:           up.Pinned,
 			ExpectedRevision: up.ExpectedRevision,
-		})
+		}, false)
 		if err != nil {
 			if errors.Is(err, nori.ErrConflict) || errors.Is(err, nori.ErrUnauthorized) || errors.Is(err, nori.ErrNotFound) {
 				continue
@@ -432,6 +455,9 @@ func (s *Service) CompactConversation(
 		srcID := strings.TrimSpace(dl.SourceInputID)
 		srcTaskID := strings.TrimSpace(dl.SourceTaskID)
 		quote := strings.TrimSpace(dl.Quote)
+		if MatchesAnyTombstone(tombstones, "", srcID, content, "") {
+			continue
+		}
 		actorID := memScope.ActorID
 		if srcID != "" {
 			g, ok := groundable[srcID]
@@ -475,9 +501,17 @@ func (s *Service) CompactConversation(
 			quote         string
 		}
 		prevByKey := make(map[prevItemKey]nori.WorkingSummaryItem)
+		dismissedSet := make(map[string]bool)
+		var dismissedIDs []string
 		var expectedRev int64
 		if prevWorking != nil {
 			expectedRev = prevWorking.Revision
+			for _, did := range prevWorking.DismissedItemIDs {
+				if did != "" && !dismissedSet[did] {
+					dismissedSet[did] = true
+					dismissedIDs = append(dismissedIDs, did)
+				}
+			}
 			for _, it := range prevWorking.Items {
 				k := prevItemKey{
 					sourceInputID: strings.TrimSpace(it.SourceInputID),
@@ -512,25 +546,42 @@ func (s *Service) CompactConversation(
 			if it.ID == "" {
 				it.ID = s.newID("wsum")
 			}
-			if seenItemIDs[it.ID] {
+			if dismissedSet[it.ID] || seenItemIDs[it.ID] {
+				continue
+			}
+			tombMatched := false
+			for _, tomb := range tombstones {
+				if MatchesWorkingSummaryItem(tomb, it) {
+					tombMatched = true
+					break
+				}
+			}
+			if tombMatched {
+				if !dismissedSet[it.ID] {
+					dismissedSet[it.ID] = true
+					dismissedIDs = append(dismissedIDs, it.ID)
+				}
 				continue
 			}
 			seenItemIDs[it.ID] = true
 			items = append(items, it)
 		}
 		gist := strings.TrimSpace(parsed.Gist)
-		if gist == "" && prevWorking != nil {
-			gist = prevWorking.Gist
+		if gist == "" && promptWorking != nil {
+			gist = promptWorking.Gist
 		}
-		lastTurnID := unextractedTurns[len(unextractedTurns)-1].ID
-		wm, err := s.SaveWorkingMemory(ctx, scope, nori.WorkingMemory{
+		gist = ScrubForgottenSentences(gist, tombstones)
+		nextWM := nori.WorkingMemory{
 			NamespaceID:       scope.NamespaceID,
 			AgentID:           scope.AgentID,
 			ConversationID:    scope.ConversationID,
 			Gist:              gist,
 			Items:             items,
-			LastCompactedTurn: lastTurnID,
-		}, expectedRev)
+			DismissedItemIDs:  dismissedIDs,
+			LastCompactedTurn: unextractedTurns[len(unextractedTurns)-1].ID,
+		}
+		nextWM = trimWorkingMemoryToBudget(nextWM, MaxWorkingMemoryBytes)
+		wm, err := s.SaveWorkingMemory(ctx, scope, nextWM, expectedRev)
 		if err != nil {
 			return CompactionResult{}, err
 		}
@@ -717,6 +768,11 @@ func (s *Service) dreamWithHeldLease(
 		dailyLogs = append(dailyLogs, dl)
 	}
 
+	tombstones, err := s.ListMemoryTombstones(ctx, dreamScope, aud)
+	if err != nil {
+		return DreamResult{}, err
+	}
+
 	promptMsgs := prompts.BuildDreamMessages(dreamScope, s.now(), coreMemories, dailyLogs)
 	resolved, err := surface.ModelResolver.ResolveModel(ctx, nori.ModelTarget{
 		NamespaceID: scope.NamespaceID,
@@ -767,6 +823,13 @@ func (s *Service) dreamWithHeldLease(
 			}
 			keep, ok := byID[keepID]
 			if !ok {
+				continue
+			}
+			mergeAbout := strings.TrimSpace(mg.About)
+			if mergeAbout == "" {
+				mergeAbout = keep.About
+			}
+			if MatchesAnyTombstone(tombstones, keep.ID, keep.SourceInputID, content, mergeAbout) {
 				continue
 			}
 			// Never promote actor_private memories into agent_shared or merge across
@@ -884,6 +947,12 @@ func (s *Service) dreamWithHeldLease(
 				}
 				if srcID := strings.TrimSpace(up.SourceInputID); srcID != "" {
 					updated.SourceInputID = srcID
+				}
+				if up.Pinned != nil {
+					updated.Pinned = *up.Pinned
+				}
+				if MatchesAnyTombstone(tombstones, keep.ID, updated.SourceInputID, updated.Content, updated.About) {
+					continue
 				}
 				updated.Visibility = keep.Visibility
 				updated.SourceActorID = keep.SourceActorID
@@ -1036,6 +1105,21 @@ func listConversationRecords(ctx context.Context, tx store.Tx, kind, conversatio
 
 func stripUntrustedProactiveData(text string) string {
 	return untrustedProactiveDataRE.ReplaceAllString(text, "")
+}
+
+func trimWorkingMemoryToBudget(wm nori.WorkingMemory, maxBytes int) nori.WorkingMemory {
+	if maxBytes <= 0 || WorkingMemoryBytes(wm) <= maxBytes {
+		return wm
+	}
+	// First drop oldest items until within budget.
+	for len(wm.Items) > 0 && WorkingMemoryBytes(wm) > maxBytes {
+		wm.Items = wm.Items[1:]
+	}
+	// If gist alone still exceeds maxBytes, clip gist safely on a UTF-8 boundary.
+	if len(wm.Gist) > maxBytes {
+		wm.Gist = clipUTF8(wm.Gist, maxBytes)
+	}
+	return wm
 }
 
 func decodeModelJSON(resp nori.ModelResponse, dst any) error {

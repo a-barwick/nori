@@ -50,6 +50,9 @@ var reservedCoreToolNames = map[string]bool{
 	"upload_read_text":  true,
 	"result_list":       true,
 	"result_read":       true,
+	"memory_read":       true,
+	"memory_search":     true,
+	"memory_get":        true,
 }
 
 // ResolveTools collects all tools across registered extensions for scope,

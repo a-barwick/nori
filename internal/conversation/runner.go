@@ -543,6 +543,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		turnRevision  int64
 		input         nori.Input
 		recentHistory []nori.Message
+		turnInputIDs  map[string]string
 		activeTasks   []nori.TaskRun
 	)
 
@@ -577,11 +578,15 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			turn nori.Turn
 			rev  int64
 		}
+		turnInputIDs = make(map[string]string, len(turnRecs))
 		var candidates []turnEntry
 		for _, rec := range turnRecs {
 			var t nori.Turn
 			if err := json.Unmarshal(rec.Payload, &t); err != nil {
 				return fmt.Errorf("conversation: decode turn %q: %w", rec.Key, err)
+			}
+			if t.ID != "" && t.InputID != "" {
+				turnInputIDs[t.ID] = t.InputID
 			}
 			if t.Status == nori.TurnPending || t.Status == nori.TurnRunning {
 				candidates = append(candidates, turnEntry{turn: t, rev: rec.Revision})
@@ -756,6 +761,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		coreMemories  []nori.CoreMemory
 		dailyLogs     []nori.DailyLogEntry
 		workingMemory *nori.WorkingMemory
+		tombstones    []nori.MemoryTombstone
 		enabledSkills []nori.Skill
 	)
 	if r.cfg.Memory != nil {
@@ -772,11 +778,29 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		if err != nil {
 			return false, err
 		}
+		tombstones, err = r.cfg.Memory.ListMemoryTombstones(ctx, turnScope, convAudience)
+		if err != nil {
+			return false, err
+		}
+		if len(tombstones) > 0 {
+			workingMemory, _ = memory.ScrubWorkingMemory(workingMemory, tombstones)
+		}
 	}
 	if r.cfg.Skills != nil {
 		enabledSkills, err = r.cfg.Skills.List(ctx, turnScope, true)
 		if err != nil {
 			return false, err
+		}
+	}
+
+	promptHistory := recentHistory
+	if len(tombstones) > 0 && len(recentHistory) > 0 {
+		promptHistory = make([]nori.Message, len(recentHistory))
+		for i, msg := range recentHistory {
+			if redacted, changed := memory.RedactForgottenSpans(msg.Text, turnInputIDs[msg.TurnID], tombstones); changed {
+				msg.Text = redacted
+			}
+			promptHistory[i] = msg
 		}
 	}
 
@@ -810,7 +834,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		DailyLogs:       dailyLogs,
 		WorkingMemory:   workingMemory,
 		ActiveTasks:     activeTasks,
-		RecentHistory:   recentHistory,
+		RecentHistory:   promptHistory,
 		AdvisoryContext: advisory,
 		Skills:          enabledSkills,
 		CurrentInput:    input,
@@ -1615,7 +1639,7 @@ func (r *Runner) executeMemoryToolCalls(
 				Replaces         string `json:"replaces"`
 				ReplacesID       string `json:"replaces_id"`
 				Quote            string `json:"quote"`
-				Pinned           bool   `json:"pinned"`
+				Pinned           *bool  `json:"pinned"`
 				ExpectedRevision int64  `json:"expected_revision"`
 			}
 			if err := json.Unmarshal(tc.Arguments, &args); err != nil {

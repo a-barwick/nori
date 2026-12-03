@@ -10,17 +10,18 @@ import (
 
 // Well-known record kinds stored in nori_records.
 const (
-	KindConversation   = "conversation"
-	KindInput          = "input"
-	KindTurn           = "turn"
-	KindMessage        = "message"
-	KindCoreMemory     = "core_memory"
-	KindDailyLog       = "daily_log"
-	KindWorkingMemory  = "working_memory"
-	KindTask           = "task"
-	KindToolCall       = "tool_call"
-	KindPermissionRule = "permission_rule"
-	KindSkill          = "skill"
+	KindConversation    = "conversation"
+	KindInput           = "input"
+	KindTurn            = "turn"
+	KindMessage         = "message"
+	KindCoreMemory      = "core_memory"
+	KindDailyLog        = "daily_log"
+	KindWorkingMemory   = "working_memory"
+	KindMemoryTombstone = "memory_tombstone"
+	KindTask            = "task"
+	KindToolCall        = "tool_call"
+	KindPermissionRule  = "permission_rule"
+	KindSkill           = "skill"
 )
 
 // Record is a versioned, audience-scoped JSON document persisted in nori_records.
