@@ -337,6 +337,19 @@ func (r *Runtime) EnqueueInput(ctx context.Context, scope nori.Scope, audience n
 	return r.conversations.EnqueueInput(ctx, scope, audience, input)
 }
 
+// EnsureIntroduction atomically queues a single silent first-visit introduction
+// turn if and only if the conversation has zero messages, zero inputs, and zero
+// turns and is not archived.
+func (r *Runtime) EnsureIntroduction(ctx context.Context, scope nori.Scope, audience nori.Audience, prompt string) (bool, error) {
+	return r.conversations.EnsureIntroduction(ctx, scope, audience, prompt)
+}
+
+// EnqueueReactionWake atomically coalesces a user reaction onto an existing
+// pending reaction turn for messageID or enqueues a new silent reaction wake turn.
+func (r *Runtime) EnqueueReactionWake(ctx context.Context, scope nori.Scope, audience nori.Audience, messageID, emoji, excerpt string) (nori.Turn, error) {
+	return r.conversations.EnqueueReactionWake(ctx, scope, audience, messageID, emoji, excerpt)
+}
+
 // ExecuteTurnSync enqueues and executes a single turn synchronously under this Runtime's worker ID.
 func (r *Runtime) ExecuteTurnSync(ctx context.Context, scope nori.Scope, audience nori.Audience, input nori.Input) (nori.Turn, error) {
 	return r.conversations.ExecuteTurnSync(ctx, scope, audience, input, r.workerID)

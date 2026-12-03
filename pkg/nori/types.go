@@ -43,10 +43,12 @@ type Input struct {
 	ConversationID string            `json:"conversation_id"`
 	ActorID        string            `json:"actor_id"`
 	ActorName      string            `json:"actor_name,omitempty"`
-	Kind           string            `json:"kind,omitempty"` // "user", "task_notification", "work_request", "intro"
+	Kind           string            `json:"kind,omitempty"` // "user", "task_notification", "work_request", "intro", "reaction"
 	Text           string            `json:"text"`
 	Parts          []json.RawMessage `json:"parts,omitempty"`
 	Attachments    []AttachmentMeta  `json:"attachments,omitempty"`
+	ModelOverride  string            `json:"model_override,omitempty"`
+	Metadata       json.RawMessage   `json:"metadata,omitempty"`
 	IdempotencyKey string            `json:"idempotency_key,omitempty"`
 	Priority       string            `json:"priority,omitempty"` // "normal" or "low"
 	CreatedAt      time.Time         `json:"created_at"`
@@ -97,6 +99,10 @@ type Message struct {
 	Role           MessageRole       `json:"role"`
 	Text           string            `json:"text"`
 	Parts          []json.RawMessage `json:"parts,omitempty"`
+	Attachments    []AttachmentMeta  `json:"attachments,omitempty"`
+	Metadata       json.RawMessage   `json:"metadata,omitempty"`
+	RunID          string            `json:"run_id,omitempty"`
+	ResultIDs      []string          `json:"result_ids,omitempty"`
 	Status         MessageStatus     `json:"status,omitempty"`
 	Reaction       *MessageReaction  `json:"reaction,omitempty"`
 	Error          *MessageError     `json:"error,omitempty"`
@@ -124,7 +130,9 @@ type Turn struct {
 	ActorID            string            `json:"actor_id"`
 	ActorName          string            `json:"actor_name,omitempty"`
 	Status             TurnStatus        `json:"status"`
+	UserMessageID      string            `json:"user_message_id,omitempty"`
 	AssistantMessageID string            `json:"assistant_message_id,omitempty"`
+	ModelOverride      string            `json:"model_override,omitempty"`
 	ReplyText          string            `json:"reply_text,omitempty"`
 	Parts              []json.RawMessage `json:"parts,omitempty"`
 	ToolCalls          []ModelToolCall   `json:"tool_calls,omitempty"`

@@ -104,6 +104,7 @@ type ModelTarget struct {
 	ActorID        string `json:"actor_id,omitempty"`
 	ConversationID string `json:"conversation_id,omitempty"`
 	Scope          string `json:"scope"`
+	ModelOverride  string `json:"model_override,omitempty"`
 }
 
 // ResolvedModel is returned by the host's ModelResolver so nori stays free of

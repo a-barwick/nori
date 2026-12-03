@@ -125,11 +125,25 @@ func BuildConversationMessages(in ConversationPromptInput) []nori.ChatMessage {
 	}
 
 	if hasCurrentInput(in.CurrentInput) {
-		msgs = append(msgs, nori.ChatMessage{
-			Role:    nori.RoleUser,
-			Content: formatCurrentInput(in.CurrentInput, audience),
-			Name:    sanitizeMessageName(in.CurrentInput.ActorName),
-		})
+		switch in.CurrentInput.Kind {
+		case "intro":
+			msgs = append(msgs, nori.ChatMessage{
+				Role:    nori.RoleSystem,
+				Content: formatIntroInput(in.CurrentInput),
+			})
+		case "reaction":
+			msgs = append(msgs, nori.ChatMessage{
+				Role:    nori.RoleUser,
+				Content: formatReactionInput(in.CurrentInput, audience),
+				Name:    sanitizeMessageName(in.CurrentInput.ActorName),
+			})
+		default:
+			msgs = append(msgs, nori.ChatMessage{
+				Role:    nori.RoleUser,
+				Content: formatCurrentInput(in.CurrentInput, audience),
+				Name:    sanitizeMessageName(in.CurrentInput.ActorName),
+			})
+		}
 	}
 
 	return msgs
@@ -658,6 +672,57 @@ func sanitizeMessageName(raw string) string {
 
 func hasCurrentInput(in nori.Input) bool {
 	return in.ID != "" || in.Text != "" || len(in.Attachments) > 0 || in.Kind != ""
+}
+
+func formatIntroInput(in nori.Input) string {
+	instruction := strings.TrimSpace(in.Text)
+	if instruction == "" {
+		instruction = "Introduce yourself briefly and warmly on this first visit, then ask how you can help."
+	}
+	return "[system: first-visit introduction — internal instruction, not typed by the user]\n" + instruction
+}
+
+func formatReactionInput(in nori.Input, audience nori.Audience) string {
+	var meta struct {
+		ReactionMessageID string `json:"reaction_message_id"`
+		Emoji             string `json:"emoji"`
+		Excerpt           string `json:"excerpt"`
+	}
+	if len(bytes.TrimSpace(in.Metadata)) > 0 {
+		_ = json.Unmarshal(in.Metadata, &meta)
+	}
+	msgID := strings.TrimSpace(meta.ReactionMessageID)
+	emoji := strings.TrimSpace(meta.Emoji)
+	excerpt := strings.TrimSpace(meta.Excerpt)
+
+	var prefix string
+	if audience == nori.AudienceShared {
+		if label := speakerLabel(in.ActorName, in.ActorID); label != "" {
+			prefix = fmt.Sprintf("[%s] ", label)
+		}
+	}
+
+	if emoji != "" && msgID != "" {
+		if excerpt != "" {
+			return fmt.Sprintf(
+				"%s[User reacted %s to your message %s: %q] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+				prefix, emoji, msgID, excerpt,
+			)
+		}
+		return fmt.Sprintf(
+			"%s[User reacted %s to your message %s] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+			prefix, emoji, msgID,
+		)
+	}
+
+	fallback := strings.TrimSpace(in.Text)
+	if fallback == "" {
+		fallback = "emoji reaction"
+	}
+	return fmt.Sprintf(
+		"%s[User reacted: %s] — reply briefly only if helpful, otherwise reply with empty text and no tool calls.",
+		prefix, fallback,
+	)
 }
 
 func formatCurrentInput(in nori.Input, audience nori.Audience) string {
