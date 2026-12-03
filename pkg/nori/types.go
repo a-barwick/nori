@@ -210,6 +210,12 @@ func (s TaskStatus) IsTerminal() bool {
 	return s == TaskCompleted || s == TaskFailed || s == TaskCancelled
 }
 
+// IsActive reports whether the task is currently live/in-flight (not terminal
+// and not parked in a resumable partial state).
+func (s TaskStatus) IsActive() bool {
+	return s == TaskQueued || s == TaskRunning || s == TaskNeedsInput
+}
+
 // IsResumable reports whether a task stopped in a resumable partial state.
 func (s TaskStatus) IsResumable() bool {
 	return s == TaskPartial
@@ -315,33 +321,34 @@ type TaskOutcome struct {
 
 // TaskRun represents a background task executed by TaskRunner.
 type TaskRun struct {
-	ID               string           `json:"id"`
-	Title            string           `json:"title,omitempty"`
-	ParentTaskID     string           `json:"parent_task_id,omitempty"`
-	ParentQuestionID string           `json:"parent_question_id,omitempty"`
-	ContinuesTaskID  string           `json:"continues_task_id,omitempty"`
-	NamespaceID      string           `json:"namespace_id"`
-	AgentID          string           `json:"agent_id"`
-	Origin           TaskOrigin       `json:"origin"`
-	Request          string           `json:"request"`
-	Attachments      []AttachmentMeta `json:"attachments,omitempty"`
-	Status           TaskStatus       `json:"status"`
-	Step             int              `json:"step"`
-	Revision         int64            `json:"revision"`
-	Tainted          bool             `json:"tainted,omitempty"`
-	BudgetUSD        float64          `json:"budget_usd,omitempty"`
-	SpentUSD         float64          `json:"spent_usd,omitempty"`
-	CostUnknown      bool             `json:"cost_unknown,omitempty"`
-	Progress         string           `json:"progress,omitempty"`
-	CurrentQuestion  *TaskQuestion    `json:"current_question,omitempty"`
-	PendingCommands  []TaskCommand    `json:"pending_commands,omitempty"`
-	AppliedCommands  []TaskCommand    `json:"applied_commands,omitempty"`
-	Holds            []TaskHold       `json:"holds,omitempty"`
-	Outcome          *TaskOutcome     `json:"outcome,omitempty"`
-	Error            string           `json:"error,omitempty"`
-	CreatedAt        time.Time        `json:"created_at"`
-	UpdatedAt        time.Time        `json:"updated_at"`
-	CompletedAt      *time.Time       `json:"completed_at,omitempty"`
+	ID                string           `json:"id"`
+	Title             string           `json:"title,omitempty"`
+	ParentTaskID      string           `json:"parent_task_id,omitempty"`
+	ParentQuestionID  string           `json:"parent_question_id,omitempty"`
+	ContinuesTaskID   string           `json:"continues_task_id,omitempty"`
+	ContinuedByTaskID string           `json:"continued_by_task_id,omitempty"`
+	NamespaceID       string           `json:"namespace_id"`
+	AgentID           string           `json:"agent_id"`
+	Origin            TaskOrigin       `json:"origin"`
+	Request           string           `json:"request"`
+	Attachments       []AttachmentMeta `json:"attachments,omitempty"`
+	Status            TaskStatus       `json:"status"`
+	Step              int              `json:"step"`
+	Revision          int64            `json:"revision"`
+	Tainted           bool             `json:"tainted,omitempty"`
+	BudgetUSD         float64          `json:"budget_usd,omitempty"`
+	SpentUSD          float64          `json:"spent_usd,omitempty"`
+	CostUnknown       bool             `json:"cost_unknown,omitempty"`
+	Progress          string           `json:"progress,omitempty"`
+	CurrentQuestion   *TaskQuestion    `json:"current_question,omitempty"`
+	PendingCommands   []TaskCommand    `json:"pending_commands,omitempty"`
+	AppliedCommands   []TaskCommand    `json:"applied_commands,omitempty"`
+	Holds             []TaskHold       `json:"holds,omitempty"`
+	Outcome           *TaskOutcome     `json:"outcome,omitempty"`
+	Error             string           `json:"error,omitempty"`
+	CreatedAt         time.Time        `json:"created_at"`
+	UpdatedAt         time.Time        `json:"updated_at"`
+	CompletedAt       *time.Time       `json:"completed_at,omitempty"`
 }
 
 // ToolCallStatus tracks the durable execution state of a tool invocation.
@@ -356,19 +363,20 @@ const (
 
 // ToolCallRecord persists an idempotent tool execution record for crash recovery.
 type ToolCallRecord struct {
-	IdempotencyKey string            `json:"idempotency_key"`
-	TaskID         string            `json:"task_id"`
-	Step           int               `json:"step"`
-	CallID         string            `json:"call_id"`
-	ToolName       string            `json:"tool_name"`
-	EffectClass    EffectClass       `json:"effect_class"`
-	Arguments      json.RawMessage   `json:"arguments,omitempty"`
-	Status         ToolCallStatus    `json:"status"`
-	Result         json.RawMessage   `json:"result,omitempty"`
-	Parts          []json.RawMessage `json:"parts,omitempty"`
-	Error          string            `json:"error,omitempty"`
-	CreatedAt      time.Time         `json:"created_at"`
-	CompletedAt    *time.Time        `json:"completed_at,omitempty"`
+	IdempotencyKey    string            `json:"idempotency_key"`
+	TaskID            string            `json:"task_id"`
+	Step              int               `json:"step"`
+	CallID            string            `json:"call_id"`
+	ToolName          string            `json:"tool_name"`
+	EffectClass       EffectClass       `json:"effect_class"`
+	OriginalArguments json.RawMessage   `json:"original_arguments,omitempty"`
+	Arguments         json.RawMessage   `json:"arguments,omitempty"`
+	Status            ToolCallStatus    `json:"status"`
+	Result            json.RawMessage   `json:"result,omitempty"`
+	Parts             []json.RawMessage `json:"parts,omitempty"`
+	Error             string            `json:"error,omitempty"`
+	CreatedAt         time.Time         `json:"created_at"`
+	CompletedAt       *time.Time        `json:"completed_at,omitempty"`
 }
 
 // Event is an ordered cross-process event stored in nori_events for SSE replay.

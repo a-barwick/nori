@@ -40,7 +40,11 @@ func NewService(st store.Store, clock func() time.Time) *Service {
 	}
 }
 
+const maxReservationCASRetries = 8
+
 // SaveRule validates and persists a standing permission rule for scope.
+// UsedOperations is server-owned: re-saving an existing rule preserves its
+// current usage count rather than resetting quota.
 func (s *Service) SaveRule(ctx context.Context, scope nori.Scope, rule nori.PermissionRule) (nori.PermissionRule, error) {
 	if s == nil || s.store == nil {
 		return nori.PermissionRule{}, errors.New("permissions: store is nil")
@@ -49,14 +53,11 @@ func (s *Service) SaveRule(ctx context.Context, scope nori.Scope, rule nori.Perm
 		return nori.PermissionRule{}, err
 	}
 
-	normalized, err := normalizeRule(rule, scope, s.clock().UTC(), false)
+	callerProvidedID := strings.TrimSpace(rule.ID) != ""
+	now := s.clock().UTC()
+	normalized, err := normalizeRule(rule, scope, now, false)
 	if err != nil {
 		return nori.PermissionRule{}, err
-	}
-
-	payload, err := json.Marshal(normalized)
-	if err != nil {
-		return nori.PermissionRule{}, fmt.Errorf("permissions: marshal rule: %w", err)
 	}
 
 	sourceActor := normalized.ActorID
@@ -64,30 +65,74 @@ func (s *Service) SaveRule(ctx context.Context, scope nori.Scope, rule nori.Perm
 		sourceActor = scope.ActorID
 	}
 
-	var storedRev int64
+	var savedRule nori.PermissionRule
 	err = s.store.WithTx(ctx, scope, func(tx store.Tx) error {
+		candidate := normalized
+		candidate.UsedOperations = 0
+
+		baseID := candidate.ID
+		var expectedRev int64
+		for attempt := 0; attempt < 32; attempt++ {
+			if attempt > 0 {
+				candidate.ID = fmt.Sprintf("%s_%d", baseID, attempt+1)
+			}
+			existingRec, gErr := tx.GetRecord(ctx, store.KindPermissionRule, candidate.ID)
+			if errors.Is(gErr, nori.ErrNotFound) {
+				expectedRev = 0
+				break
+			}
+			if gErr != nil {
+				return gErr
+			}
+			var existing nori.PermissionRule
+			if uErr := json.Unmarshal(existingRec.Payload, &existing); uErr != nil {
+				return fmt.Errorf("permissions: unmarshal existing rule %q: %w", candidate.ID, uErr)
+			}
+			// If caller did not specify an ID and the deterministic ID belongs to
+			// a rule whose core identity was later mutated via UpdateRule, pick
+			// the next deterministic suffix instead of clobbering it.
+			if !callerProvidedID && (existing.ToolName != candidate.ToolName || existing.Effect != candidate.Effect || existing.ActorID != candidate.ActorID) {
+				continue
+			}
+			candidate.UsedOperations = existing.UsedOperations
+			if !existing.CreatedAt.IsZero() && rule.CreatedAt.IsZero() {
+				candidate.CreatedAt = existing.CreatedAt.UTC()
+			}
+			expectedRev = existingRec.Revision
+			break
+		}
+
+		payload, mErr := json.Marshal(candidate)
+		if mErr != nil {
+			return fmt.Errorf("permissions: marshal rule: %w", mErr)
+		}
+
+		putOpts := store.PutRecordOpts{}
+		if expectedRev > 0 {
+			putOpts.ExpectedRevision = expectedRev
+		}
 		rec, txErr := tx.PutRecord(ctx, store.Record{
 			NamespaceID:   scope.NamespaceID,
 			AgentID:       scope.AgentID,
 			Kind:          store.KindPermissionRule,
-			Key:           normalized.ID,
+			Key:           candidate.ID,
 			Visibility:    nori.VisibilityAgentShared,
 			SourceActorID: sourceActor,
 			Payload:       payload,
-			CreatedAt:     normalized.CreatedAt,
-			UpdatedAt:     normalized.UpdatedAt,
-		}, store.PutRecordOpts{})
+			CreatedAt:     candidate.CreatedAt,
+			UpdatedAt:     candidate.UpdatedAt,
+		}, putOpts)
 		if txErr != nil {
 			return txErr
 		}
-		storedRev = rec.Revision
+		candidate.Revision = rec.Revision
+		savedRule = candidate
 		return nil
 	})
 	if err != nil {
 		return nori.PermissionRule{}, err
 	}
-	normalized.Revision = storedRev
-	return normalized, nil
+	return savedRule, nil
 }
 
 // GetRule returns a single standing permission rule by ID.
@@ -150,9 +195,8 @@ func (s *Service) UpdateRule(ctx context.Context, scope nori.Scope, rule nori.Pe
 		if rule.CreatedAt.IsZero() && !existing.CreatedAt.IsZero() {
 			normalized.CreatedAt = existing.CreatedAt.UTC()
 		}
-		if normalized.UsedOperations == 0 && existing.UsedOperations > 0 && rule.UsedOperations == 0 {
-			normalized.UsedOperations = existing.UsedOperations
-		}
+		// UsedOperations is server-owned and must never be overwritten by callers.
+		normalized.UsedOperations = existing.UsedOperations
 		normalized.UpdatedAt = now
 		if expectedRev <= 0 {
 			expectedRev = existingRec.Revision
@@ -242,15 +286,18 @@ func (s *Service) ListRules(ctx context.Context, scope nori.Scope) ([]nori.Permi
 	return rules, nil
 }
 
-// EvaluateWithRule evaluates standing permission rules and returns both the
-// decision and the matched rule ID (if any).
-func (s *Service) EvaluateWithRule(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (Decision, string, error) {
-	rules, err := s.ListRules(ctx, scope)
-	if err != nil {
-		return "", "", err
-	}
-
-	now := s.clock().UTC()
+// evaluateRules computes the permission decision from rules for (scope, tool, now).
+//
+// Semantics for narrow-scoped rules (those restricting AutomationID, ActionClasses,
+// ConnectionIDs, Recipients, or ResourceIDs) when evaluated without a host
+// argument-inspecting PermissionEvaluator:
+//   - Narrow allow rules are ignored (fail-closed: the engine cannot verify arguments).
+//   - Narrow deny and ask rules conservatively escalate to DecisionAsk (fail-safe:
+//     the engine cannot prove the target does not match the narrow restriction).
+//
+// Tool-wide rules (!hasNarrowScope) apply normally with precedence:
+// actor deny > actor ask > actor allow > agent deny > agent ask > agent allow > tool.NeedsApproval.
+func evaluateRules(rules []nori.PermissionRule, scope nori.Scope, tool nori.ExtensionTool, now time.Time) (Decision, string) {
 	var actorAllowID, actorAskID, actorDenyID string
 	var agentAllowID, agentAskID, agentDenyID string
 
@@ -264,15 +311,21 @@ func (s *Service) EvaluateWithRule(ctx context.Context, scope nori.Scope, tool n
 		if rule.MaxOperations > 0 && rule.UsedOperations >= rule.MaxOperations {
 			continue
 		}
-		if rule.Effect == string(DecisionAllow) && hasNarrowScope(rule) {
-			continue
+
+		effective := rule.Effect
+		if hasNarrowScope(rule) {
+			if rule.Effect == string(DecisionAllow) {
+				continue
+			}
+			// Narrow deny/ask cannot be matched against arguments here; fail safe to ask.
+			effective = string(DecisionAsk)
 		}
 
 		if rule.ActorID != "" {
 			if scope.ActorID == "" || rule.ActorID != scope.ActorID {
 				continue
 			}
-			switch rule.Effect {
+			switch effective {
 			case string(DecisionDeny):
 				if actorDenyID == "" {
 					actorDenyID = rule.ID
@@ -289,7 +342,7 @@ func (s *Service) EvaluateWithRule(ctx context.Context, scope nori.Scope, tool n
 			continue
 		}
 
-		switch rule.Effect {
+		switch effective {
 		case string(DecisionDeny):
 			if agentDenyID == "" {
 				agentDenyID = rule.ID
@@ -306,27 +359,232 @@ func (s *Service) EvaluateWithRule(ctx context.Context, scope nori.Scope, tool n
 	}
 
 	if actorDenyID != "" {
-		return DecisionDeny, actorDenyID, nil
+		return DecisionDeny, actorDenyID
 	}
 	if actorAskID != "" {
-		return DecisionAsk, actorAskID, nil
+		return DecisionAsk, actorAskID
 	}
 	if actorAllowID != "" {
-		return DecisionAllow, actorAllowID, nil
+		return DecisionAllow, actorAllowID
 	}
 	if agentDenyID != "" {
-		return DecisionDeny, agentDenyID, nil
+		return DecisionDeny, agentDenyID
 	}
 	if agentAskID != "" {
-		return DecisionAsk, agentAskID, nil
+		return DecisionAsk, agentAskID
 	}
 	if agentAllowID != "" {
-		return DecisionAllow, agentAllowID, nil
+		return DecisionAllow, agentAllowID
 	}
 	if tool.NeedsApproval {
-		return DecisionAsk, "", nil
+		return DecisionAsk, ""
 	}
-	return DecisionAllow, "", nil
+	return DecisionAllow, ""
+}
+
+// HasToolWideDeny reports whether an unexpired, unexhausted, tool-wide
+// (non-narrow-scoped) explicit deny standing rule matches (scope, tool).
+// Called before honoring a host PermissionEvaluator Allow decision so explicit
+// user deny rules cannot be silently bypassed.
+func (s *Service) HasToolWideDeny(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (bool, string, error) {
+	if s == nil || s.store == nil {
+		return false, "", nil
+	}
+	rules, err := s.ListRules(ctx, scope)
+	if err != nil {
+		return false, "", err
+	}
+	now := s.clock().UTC()
+	var agentDenyID string
+	for _, rule := range rules {
+		if rule.Effect != string(DecisionDeny) {
+			continue
+		}
+		if rule.ToolName != tool.Spec.Name && rule.ToolName != "*" {
+			continue
+		}
+		if rule.ExpiresAt != nil && !rule.ExpiresAt.IsZero() && !now.Before(rule.ExpiresAt.UTC()) {
+			continue
+		}
+		if rule.MaxOperations > 0 && rule.UsedOperations >= rule.MaxOperations {
+			continue
+		}
+		if hasNarrowScope(rule) {
+			continue
+		}
+		if rule.ActorID != "" {
+			if scope.ActorID != "" && rule.ActorID == scope.ActorID {
+				return true, rule.ID, nil
+			}
+			continue
+		}
+		if agentDenyID == "" {
+			agentDenyID = rule.ID
+		}
+	}
+	if agentDenyID != "" {
+		return true, agentDenyID, nil
+	}
+	return false, "", nil
+}
+
+// EvaluateWithRule evaluates standing permission rules without mutating usage
+// counters and returns both the decision and matched rule ID (if any).
+func (s *Service) EvaluateWithRule(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (Decision, string, error) {
+	rules, err := s.ListRules(ctx, scope)
+	if err != nil {
+		return "", "", err
+	}
+	dec, ruleID := evaluateRules(rules, scope, tool, s.clock().UTC())
+	return dec, ruleID, nil
+}
+
+// EvaluateAndReserve evaluates standing permission rules and, when an allow
+// rule with MaxOperations > 0 matches, atomically reserves one operation slot
+// in the same store transaction (retrying on optimistic concurrency conflict).
+func (s *Service) EvaluateAndReserve(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (Decision, string, error) {
+	if s == nil || s.store == nil {
+		return "", "", errors.New("permissions: store is nil")
+	}
+	if err := scope.Validate(); err != nil {
+		return "", "", err
+	}
+
+	for attempt := 0; attempt < maxReservationCASRetries; attempt++ {
+		now := s.clock().UTC()
+		var dec Decision
+		var ruleID string
+		err := s.store.WithTx(ctx, scope, func(tx store.Tx) error {
+			recs, lErr := tx.ListRecords(ctx, store.ListRecordsOpts{Kind: store.KindPermissionRule})
+			if lErr != nil {
+				return lErr
+			}
+			rules := make([]nori.PermissionRule, 0, len(recs))
+			recByID := make(map[string]store.Record, len(recs))
+			ruleByID := make(map[string]nori.PermissionRule, len(recs))
+			for _, rec := range recs {
+				var rule nori.PermissionRule
+				if uErr := json.Unmarshal(rec.Payload, &rule); uErr != nil {
+					return fmt.Errorf("permissions: unmarshal rule %q: %w", rec.Key, uErr)
+				}
+				rule.Revision = rec.Revision
+				rules = append(rules, rule)
+				recByID[rule.ID] = rec
+				ruleByID[rule.ID] = rule
+			}
+			dec, ruleID = evaluateRules(rules, scope, tool, now)
+			if dec != DecisionAllow || ruleID == "" {
+				return nil
+			}
+			matched, ok := ruleByID[ruleID]
+			if !ok || matched.MaxOperations <= 0 {
+				return nil
+			}
+			if matched.UsedOperations >= matched.MaxOperations {
+				return nori.ErrConflict
+			}
+			matched.UsedOperations++
+			matched.UpdatedAt = now
+			payload, mErr := json.Marshal(matched)
+			if mErr != nil {
+				return mErr
+			}
+			storedRec := recByID[ruleID]
+			_, pErr := tx.PutRecord(ctx, store.Record{
+				NamespaceID:   storedRec.NamespaceID,
+				AgentID:       storedRec.AgentID,
+				Kind:          store.KindPermissionRule,
+				Key:           storedRec.Key,
+				Visibility:    storedRec.Visibility,
+				SourceActorID: storedRec.SourceActorID,
+				Payload:       payload,
+				CreatedAt:     storedRec.CreatedAt,
+				UpdatedAt:     now,
+			}, store.PutRecordOpts{ExpectedRevision: storedRec.Revision})
+			return pErr
+		})
+		if errors.Is(err, nori.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return "", "", err
+		}
+		return dec, ruleID, nil
+	}
+	return "", "", nori.ErrConflict
+}
+
+// ReserveRuleUsage atomically verifies that ruleID is still unexpired and under
+// MaxOperations and increments UsedOperations inside a single CAS transaction.
+// Returns (true, nil) when the rule has no quota cap or a slot was reserved,
+// and (false, nil) when the rule is missing, expired, or quota-exhausted.
+func (s *Service) ReserveRuleUsage(ctx context.Context, scope nori.Scope, ruleID string) (bool, error) {
+	if s == nil || s.store == nil || !nori.ValidID(ruleID) {
+		return true, nil
+	}
+	if err := scope.Validate(); err != nil {
+		return false, err
+	}
+
+	for attempt := 0; attempt < maxReservationCASRetries; attempt++ {
+		now := s.clock().UTC()
+		reserved := false
+		err := s.store.WithTx(ctx, scope, func(tx store.Tx) error {
+			rec, gErr := tx.GetRecord(ctx, store.KindPermissionRule, ruleID)
+			if gErr != nil {
+				if errors.Is(gErr, nori.ErrNotFound) {
+					reserved = false
+					return nil
+				}
+				return gErr
+			}
+			var rule nori.PermissionRule
+			if uErr := json.Unmarshal(rec.Payload, &rule); uErr != nil {
+				return uErr
+			}
+			if rule.ExpiresAt != nil && !rule.ExpiresAt.IsZero() && !now.Before(rule.ExpiresAt.UTC()) {
+				reserved = false
+				return nil
+			}
+			if rule.MaxOperations <= 0 {
+				reserved = true
+				return nil
+			}
+			if rule.UsedOperations >= rule.MaxOperations {
+				reserved = false
+				return nil
+			}
+			rule.UsedOperations++
+			rule.UpdatedAt = now
+			payload, mErr := json.Marshal(rule)
+			if mErr != nil {
+				return mErr
+			}
+			if _, pErr := tx.PutRecord(ctx, store.Record{
+				NamespaceID:   rec.NamespaceID,
+				AgentID:       rec.AgentID,
+				Kind:          store.KindPermissionRule,
+				Key:           rec.Key,
+				Visibility:    rec.Visibility,
+				SourceActorID: rec.SourceActorID,
+				Payload:       payload,
+				CreatedAt:     rec.CreatedAt,
+				UpdatedAt:     now,
+			}, store.PutRecordOpts{ExpectedRevision: rec.Revision}); pErr != nil {
+				return pErr
+			}
+			reserved = true
+			return nil
+		})
+		if errors.Is(err, nori.ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		return reserved, nil
+	}
+	return false, nori.ErrConflict
 }
 
 // Evaluate determines whether tool execution is allowed, denied, or requires approval.
@@ -335,43 +593,10 @@ func (s *Service) Evaluate(ctx context.Context, scope nori.Scope, tool nori.Exte
 	return dec, err
 }
 
-// IncrementUsage increments UsedOperations on ruleID if present in scope.
+// IncrementUsage atomically reserves one operation on ruleID if present in scope.
 func (s *Service) IncrementUsage(ctx context.Context, scope nori.Scope, ruleID string) error {
-	if s == nil || s.store == nil || !nori.ValidID(ruleID) {
-		return nil
-	}
-	now := s.clock().UTC()
-	return s.store.WithTx(ctx, scope, func(tx store.Tx) error {
-		rec, err := tx.GetRecord(ctx, store.KindPermissionRule, ruleID)
-		if err != nil {
-			if errors.Is(err, nori.ErrNotFound) {
-				return nil
-			}
-			return err
-		}
-		var rule nori.PermissionRule
-		if err := json.Unmarshal(rec.Payload, &rule); err != nil {
-			return err
-		}
-		rule.UsedOperations++
-		rule.UpdatedAt = now
-		payload, err := json.Marshal(rule)
-		if err != nil {
-			return err
-		}
-		_, err = tx.PutRecord(ctx, store.Record{
-			NamespaceID:   rec.NamespaceID,
-			AgentID:       rec.AgentID,
-			Kind:          store.KindPermissionRule,
-			Key:           rec.Key,
-			Visibility:    rec.Visibility,
-			SourceActorID: rec.SourceActorID,
-			Payload:       payload,
-			CreatedAt:     rec.CreatedAt,
-			UpdatedAt:     now,
-		}, store.PutRecordOpts{ExpectedRevision: rec.Revision})
-		return err
-	})
+	_, err := s.ReserveRuleUsage(ctx, scope, ruleID)
+	return err
 }
 
 func normalizeRule(rule nori.PermissionRule, scope nori.Scope, now time.Time, requireID bool) (nori.PermissionRule, error) {
@@ -465,7 +690,10 @@ func hasNarrowScope(rule nori.PermissionRule) bool {
 		}
 		return false
 	}
-	return !isWildcard(rule.ConnectionIDs) || !isWildcard(rule.Recipients) || !isWildcard(rule.ResourceIDs)
+	return !isWildcard(rule.ActionClasses) ||
+		!isWildcard(rule.ConnectionIDs) ||
+		!isWildcard(rule.Recipients) ||
+		!isWildcard(rule.ResourceIDs)
 }
 
 func summarizeRule(r nori.PermissionRule) string {
@@ -504,8 +732,12 @@ func summarizeRule(r nori.PermissionRule) string {
 
 func deterministicRuleID(rule nori.PermissionRule) string {
 	base := fmt.Sprintf("%s\x00%s\x00%s", rule.ToolName, rule.ActorID, rule.Effect)
-	if len(rule.ConnectionIDs) > 0 || len(rule.Recipients) > 0 || len(rule.ResourceIDs) > 0 || rule.AutomationID != "" {
-		extra, _ := json.Marshal([]any{rule.ConnectionIDs, rule.Recipients, rule.ResourceIDs, rule.AutomationID})
+	var expStr string
+	if rule.ExpiresAt != nil && !rule.ExpiresAt.IsZero() {
+		expStr = rule.ExpiresAt.UTC().Format(time.RFC3339Nano)
+	}
+	if len(rule.ActionClasses) > 0 || len(rule.ConnectionIDs) > 0 || len(rule.Recipients) > 0 || len(rule.ResourceIDs) > 0 || rule.AutomationID != "" || expStr != "" || rule.MaxOperations > 0 {
+		extra, _ := json.Marshal([]any{rule.ActionClasses, rule.ConnectionIDs, rule.Recipients, rule.ResourceIDs, rule.AutomationID, expStr, rule.MaxOperations})
 		base += "\x00" + string(extra)
 	}
 	sum := sha256.Sum256([]byte(base))

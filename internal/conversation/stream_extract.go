@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/a-barwick/nori/pkg/nori"
@@ -351,13 +353,34 @@ func decodePartialJSONString(s string) (string, bool) {
 				if i+6 > len(s) {
 					return b.String(), b.Len() > 0
 				}
-				var decoded string
-				if json.Unmarshal([]byte(`"`+s[i:i+6]+`"`), &decoded) == nil {
-					b.WriteString(decoded)
-					i += 5
-				} else {
+				u1, err := strconv.ParseUint(s[i+2:i+6], 16, 16)
+				if err != nil {
 					return b.String(), b.Len() > 0
 				}
+				r1 := rune(u1)
+				if utf16.IsSurrogate(r1) {
+					if r1 >= 0xD800 && r1 <= 0xDBFF {
+						// High surrogate: wait for the trailing low surrogate \uXXXX.
+						if i+12 > len(s) {
+							return b.String(), b.Len() > 0
+						}
+						if s[i+6] == '\\' && s[i+7] == 'u' {
+							if u2, err2 := strconv.ParseUint(s[i+8:i+12], 16, 16); err2 == nil {
+								r2 := rune(u2)
+								if r2 >= 0xDC00 && r2 <= 0xDFFF {
+									b.WriteRune(utf16.DecodeRune(r1, r2))
+									i += 11
+									continue
+								}
+							}
+						}
+					}
+					b.WriteRune(utf8.RuneError)
+					i += 5
+					continue
+				}
+				b.WriteRune(r1)
+				i += 5
 			default:
 				return b.String(), b.Len() > 0
 			}
@@ -559,7 +582,7 @@ func stripTagsOutsideCode(s string, tags []string, allowUnclosedInline bool) str
 	lower := strings.ToLower(s)
 	anyPresent := false
 	for _, tag := range tags {
-		if strings.Contains(lower, tag) {
+		if strings.Contains(lower, "<"+tag) || strings.Contains(lower, "</"+tag) {
 			anyPresent = true
 			break
 		}
@@ -631,17 +654,45 @@ func isPartialStreamTagTail(tail string, tags []string) bool {
 	return false
 }
 
+// unclosedInlineCodeStart returns the byte offset of an unclosed inline
+// backtick run in the trailing paragraph (outside fenced code blocks), or -1
+// if all inline backtick runs are closed.
+func unclosedInlineCodeStart(s string) int {
+	closedSpans := markdownCodeSpans(s, false)
+	withUnclosed := markdownCodeSpans(s, true)
+	if len(withUnclosed) <= len(closedSpans) {
+		return -1
+	}
+	// Find any span present in withUnclosed that extends to len(s) and is not in closedSpans.
+	closedSet := make(map[byteSpan]bool, len(closedSpans))
+	for _, sp := range closedSpans {
+		closedSet[sp] = true
+	}
+	for i := len(withUnclosed) - 1; i >= 0; i-- {
+		sp := withUnclosed[i]
+		if !closedSet[sp] && sp.end == len(s) {
+			return sp.start
+		}
+	}
+	return -1
+}
+
 // StripTagsForStream removes configured XML-like wrapper tags outside Markdown
 // code blocks and inline code spans, and holds back any incomplete trailing
-// tag prefix so raw markup never flashes mid-stream.
+// tag prefix (or an unclosed inline code run containing '<') so raw markup
+// never flashes mid-stream and streaming output stays prefix-consistent with Flush.
 func StripTagsForStream(s string, tags []string) string {
 	if s == "" || len(tags) == 0 {
 		return s
 	}
-	cleaned := stripTagsOutsideCode(s, tags, true)
+	work := s
+	if openTick := unclosedInlineCodeStart(work); openTick >= 0 && strings.ContainsRune(work[openTick:], '<') {
+		work = work[:openTick]
+	}
+	cleaned := stripTagsOutsideCode(work, tags, false)
 	if idx := strings.LastIndexByte(cleaned, '<'); idx >= 0 {
 		tail := strings.ToLower(cleaned[idx:])
-		if !strings.Contains(tail, ">") && !offsetInSpans(idx, markdownCodeSpans(cleaned, true)) {
+		if !strings.Contains(tail, ">") && !offsetInSpans(idx, markdownCodeSpans(cleaned, false)) {
 			if isPartialStreamTagTail(tail, tags) {
 				cleaned = cleaned[:idx]
 			}
@@ -653,7 +704,9 @@ func StripTagsForStream(s string, tags []string) string {
 // streamDeltaSanitizer incrementally sanitizes model token chunks so raw
 // structured wrapper tags and partial JSON routing envelopes never flash in
 // live ephemeral token.delta events while preserving full text for settlement.
+// Safe for concurrent Push/Flush/Reset calls across streaming callbacks.
 type streamDeltaSanitizer struct {
+	mu        sync.Mutex
 	tags      []string
 	untrusted bool
 	raw       strings.Builder
@@ -668,34 +721,40 @@ func newStreamDeltaSanitizer(cfg nori.FormattingConfig, untrusted bool) *streamD
 }
 
 func (s *streamDeltaSanitizer) Reset() {
+	s.mu.Lock()
 	s.raw.Reset()
 	s.emitted = ""
+	s.mu.Unlock()
 }
 
 func (s *streamDeltaSanitizer) Push(chunk string) string {
 	if chunk == "" {
 		return ""
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.raw.WriteString(chunk)
-	visible, ok := s.extractVisible(true)
+	visible, ok := s.extractVisibleLocked(true)
 	if !ok {
 		return ""
 	}
-	return s.advance(visible)
+	return s.advanceLocked(visible)
 }
 
 func (s *streamDeltaSanitizer) Flush() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.raw.Len() == 0 {
 		return ""
 	}
-	visible, ok := s.extractVisible(false)
+	visible, ok := s.extractVisibleLocked(false)
 	if !ok {
 		return ""
 	}
-	return s.advance(visible)
+	return s.advanceLocked(visible)
 }
 
-func (s *streamDeltaSanitizer) extractVisible(holdPartialTags bool) (string, bool) {
+func (s *streamDeltaSanitizer) extractVisibleLocked(holdPartialTags bool) (string, bool) {
 	full := s.raw.String()
 	trimmedLeft := strings.TrimLeft(full, " \t\r\n")
 	if strings.HasPrefix(trimmedLeft, "{") && isRoutingJSONPrefix(trimmedLeft) {
@@ -707,16 +766,11 @@ func (s *streamDeltaSanitizer) extractVisible(holdPartialTags bool) (string, boo
 			text, _, ok = structuredTextPartial(trimmedLeft)
 		}
 		if !ok {
-			if holdPartialTags {
-				return "", false
-			}
-			// At stream end, if it turned out to be strict routing JSON with empty text, emit nothing.
-			if hasStrictRoutingTopLevelKeys(trimmedLeft) {
-				return "", false
-			}
-		} else {
-			full = text
+			// Never leak malformed, truncated, or action-bearing routing JSON envelopes
+			// on either mid-stream Push or final Flush.
+			return "", false
 		}
+		full = text
 	}
 
 	if len(s.tags) == 0 {
@@ -740,7 +794,7 @@ func (s *streamDeltaSanitizer) extractVisible(holdPartialTags bool) (string, boo
 	return cleaned, true
 }
 
-func (s *streamDeltaSanitizer) advance(visible string) string {
+func (s *streamDeltaSanitizer) advanceLocked(visible string) string {
 	if len(visible) <= len(s.emitted) {
 		return ""
 	}

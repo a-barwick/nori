@@ -161,7 +161,7 @@ func (r *Runner) ensureConversationTx(
 		}
 		existing.Revision = rec.Revision
 		if existing.Audience == nori.AudiencePrivate {
-			if !scope.IsAdmin && existing.OwnerActorID != "" && scope.ActorID != existing.OwnerActorID {
+			if !scope.IsAdmin && (existing.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != existing.OwnerActorID) {
 				return nori.Conversation{}, nori.ErrUnauthorized
 			}
 		}
@@ -296,7 +296,7 @@ func (r *Runner) EnqueueInput(ctx context.Context, scope nori.Scope, audience no
 		if err != nil {
 			return err
 		}
-		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && conv.OwnerActorID != "" && actorID != conv.OwnerActorID {
+		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || actorID == "" || actorID != conv.OwnerActorID) {
 			return nori.ErrUnauthorized
 		}
 		if conv.Status == nori.ConversationArchived {
@@ -707,7 +707,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			if tr.Origin.ConversationID != convID {
 				continue
 			}
-			if tr.Status.IsTerminal() {
+			if !tr.Status.IsActive() {
 				continue
 			}
 			tr.Revision = rec.Revision
@@ -857,14 +857,28 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 	}
 
 	sanitizer := newStreamDeltaSanitizer(r.cfg.Surface.Formatting, untrustedTurn)
+	var (
+		deltaMu     sync.Mutex
+		deltaSeq    int64
+		deltaOffset int
+	)
 	emitEphemeralDelta := func(text string) {
 		if text == "" || r.cfg.EphemeralStream == nil || ctx.Err() != nil {
 			return
 		}
+		deltaMu.Lock()
+		deltaSeq++
+		seq := deltaSeq
+		offset := deltaOffset
+		deltaOffset += len(text)
+		deltaMu.Unlock()
+
 		payload, err := json.Marshal(map[string]any{
 			"turn_id":         turn.ID,
 			"conversation_id": convID,
 			"delta":           text,
+			"seq":             seq,
+			"offset":          offset,
 		})
 		if err != nil {
 			return
@@ -947,10 +961,6 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			allToolCalls = append(allToolCalls, normalizedCalls...)
 			txToolCalls = append(txToolCalls, normalizedCalls...)
 			replyText = resp.Text
-			if strings.TrimSpace(replyText) == "" && !onlyReactToolCalls(normalizedCalls) {
-				replyText = deterministicToolAck(normalizedCalls)
-				emitEphemeralDelta(replyText)
-			}
 			break
 		}
 
@@ -1113,11 +1123,12 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 	}
 
 	// Step 5: Execute memory outer tools (remember, forget) after verifying lease.
+	var succeededMemoryTools []string
 	if r.cfg.Memory != nil && len(txToolCalls) > 0 {
 		if err := r.verifyAndRenewLaneLease(ctx, turnScope, laneKey, leaseToken); err != nil {
 			return false, err
 		}
-		r.executeMemoryToolCalls(ctx, turnScope, convAudience, turn, txToolCalls)
+		succeededMemoryTools = r.executeMemoryToolCalls(ctx, turnScope, convAudience, turn, txToolCalls)
 	}
 
 	// Step 6: Extract host-formatted parts (if configured), verify/renew lease,
@@ -1129,6 +1140,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		replyText = strings.TrimSpace(cleaned)
 		collectedParts = appendValidParts(collectedParts, extracted)
 	}
+	needFallbackAck := !untrustedTurn && replyText == "" && len(txToolCalls) > 0 && !onlyReactToolCalls(txToolCalls)
 	cmdHandler := r.getTaskCommandHandler()
 
 	err = r.cfg.Store.WithTx(ctx, turnScope, func(tx store.Tx) error {
@@ -1158,6 +1170,22 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			return err
 		}
 
+		// Compute fallback ack strictly from tool calls that actually succeeded
+		// so we never claim work started when dispatch/steer/stop failed validation.
+		settledReply := replyText
+		if needFallbackAck {
+			succeededTools := make([]string, 0, len(commands)+len(succeededMemoryTools))
+			for _, cmd := range commands {
+				if name := taskCommandToolName(cmd.Kind); name != "" {
+					succeededTools = append(succeededTools, name)
+				}
+			}
+			succeededTools = append(succeededTools, succeededMemoryTools...)
+			if len(succeededTools) > 0 {
+				settledReply = r.fallbackToolAck(succeededTools)
+			}
+		}
+
 		assistantMsgID := prefixedID("msg_asst_", curTurn.ID)
 		assistantMsg := nori.Message{
 			ID:             assistantMsgID,
@@ -1165,7 +1193,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			ConversationID: convID,
 			ActorID:        turnScope.AgentID,
 			Role:           nori.RoleAssistant,
-			Text:           replyText,
+			Text:           settledReply,
 			Parts:          cloneParts(collectedParts),
 			Status:         nori.MessageCompleted,
 			CreatedAt:      now,
@@ -1191,7 +1219,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 		settledAt := now
 		curTurn.Status = nori.TurnCompleted
 		curTurn.AssistantMessageID = assistantMsgID
-		curTurn.ReplyText = replyText
+		curTurn.ReplyText = settledReply
 		curTurn.Parts = cloneParts(collectedParts)
 		curTurn.ToolCalls = toolCalls
 		curTurn.Commands = commands
@@ -1220,7 +1248,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			"conversation_id":      convID,
 			"actor_id":             curTurn.ActorID,
 			"assistant_message_id": assistantMsgID,
-			"reply_text":           replyText,
+			"reply_text":           settledReply,
 			"commands":             commands,
 		}
 		if len(collectedParts) > 0 {
@@ -1247,7 +1275,7 @@ func (r *Runner) RunLane(ctx context.Context, scope nori.Scope, laneKey, leaseTo
 			"turn_id":         curTurn.ID,
 			"conversation_id": convID,
 			"actor_id":        curTurn.ActorID,
-			"reply_text":      replyText,
+			"reply_text":      settledReply,
 			"commands":        commands,
 		}
 		if len(collectedParts) > 0 {
@@ -1401,7 +1429,7 @@ func (r *Runner) PromoteConversation(ctx context.Context, scope nori.Scope, from
 		if err := json.Unmarshal(fromRec.Payload, &fromConv); err != nil {
 			return fmt.Errorf("conversation: decode conversation %q: %w", fromConvID, err)
 		}
-		if fromConv.Audience == nori.AudiencePrivate && !scope.IsAdmin && fromConv.OwnerActorID != "" && scope.ActorID != fromConv.OwnerActorID {
+		if fromConv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (fromConv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != fromConv.OwnerActorID) {
 			return nori.ErrUnauthorized
 		}
 
@@ -1575,7 +1603,8 @@ func (r *Runner) executeMemoryToolCalls(
 	audience nori.Audience,
 	turn nori.Turn,
 	calls []nori.ModelToolCall,
-) {
+) []string {
+	var succeeded []string
 	for _, tc := range calls {
 		switch tc.Name {
 		case "remember":
@@ -1596,7 +1625,7 @@ func (r *Runner) executeMemoryToolCalls(
 			if replaces == "" {
 				replaces = strings.TrimSpace(args.Replaces)
 			}
-			_, _ = r.cfg.Memory.Remember(ctx, turnScope, audience, memory.RememberRequest{
+			if _, err := r.cfg.Memory.Remember(ctx, turnScope, audience, memory.RememberRequest{
 				Content:          args.Content,
 				About:            args.About,
 				Section:          args.Section,
@@ -1605,7 +1634,9 @@ func (r *Runner) executeMemoryToolCalls(
 				SourceInputID:    turn.InputID,
 				Pinned:           args.Pinned,
 				ExpectedRevision: args.ExpectedRevision,
-			})
+			}); err == nil {
+				succeeded = append(succeeded, "remember")
+			}
 		case "forget":
 			var args struct {
 				MemoryID string `json:"memory_id"`
@@ -1621,9 +1652,12 @@ func (r *Runner) executeMemoryToolCalls(
 			if memID == "" {
 				continue
 			}
-			_ = r.cfg.Memory.Forget(ctx, turnScope, memID)
+			if err := r.cfg.Memory.Forget(ctx, turnScope, memID); err == nil {
+				succeeded = append(succeeded, "forget")
+			}
 		}
 	}
+	return succeeded
 }
 
 func (r *Runner) executeTxToolCalls(
@@ -1676,7 +1710,7 @@ func (r *Runner) executeTxToolCalls(
 				attached = input.Attachments
 			}
 			taskRun, err := handler.Dispatch(ctx, tx, turnScope, audience, turn, DispatchArgs{
-				Title:       strings.TrimSpace(args.Title),
+				Title:       truncateTitle(args.Title),
 				Request:     args.Request,
 				ForTaskID:   forTaskID,
 				QuestionID:  strings.TrimSpace(args.QuestionID),
@@ -2114,10 +2148,50 @@ func onlyReactToolCalls(calls []nori.ModelToolCall) bool {
 	return true
 }
 
-// deterministicToolAck returns a zero-cost, warm, concise (4–6 word) fallback
-// acknowledgment when a model emits async outer tool calls without pre-tool text.
-// Every phrase complies with Nori's voice lint rules and never leaks tool names.
-func deterministicToolAck(calls []nori.ModelToolCall) string {
+const maxDispatchedTitleLen = 160
+
+func truncateTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxDispatchedTitleLen {
+		return s
+	}
+	return strings.TrimSpace(string(runes[:maxDispatchedTitleLen]))
+}
+
+func taskCommandToolName(kind nori.TaskCommandKind) string {
+	switch kind {
+	case nori.CmdDispatch:
+		return "dispatch"
+	case nori.CmdSteer:
+		return "steer"
+	case nori.CmdAnswer:
+		return "answer"
+	case nori.CmdStop:
+		return "stop"
+	case nori.CmdHold:
+		return "hold"
+	default:
+		return ""
+	}
+}
+
+// fallbackToolAck returns a zero-cost, concise fallback acknowledgment when a
+// model emits non-silent outer tool calls with empty text and those tool calls
+// succeed. Hosts may override wording via Surface.Formatting.FallbackToolAck.
+func (r *Runner) fallbackToolAck(toolNames []string) string {
+	if r != nil && r.cfg.Surface.Formatting.FallbackToolAck != nil {
+		if custom := strings.TrimSpace(r.cfg.Surface.Formatting.FallbackToolAck(toolNames)); custom != "" {
+			return custom
+		}
+	}
+	return defaultToolAck(toolNames)
+}
+
+func defaultToolAck(toolNames []string) string {
 	var (
 		dispatchCount int
 		hasSteer      bool
@@ -2127,8 +2201,8 @@ func deterministicToolAck(calls []nori.ModelToolCall) string {
 		hasRemember   bool
 		hasForget     bool
 	)
-	for _, tc := range calls {
-		switch tc.Name {
+	for _, name := range toolNames {
+		switch name {
 		case "dispatch":
 			dispatchCount++
 		case "steer":
@@ -2147,23 +2221,23 @@ func deterministicToolAck(calls []nori.ModelToolCall) string {
 	}
 	switch {
 	case dispatchCount > 1:
-		return "On it—starting those now."
+		return "Starting those now."
 	case dispatchCount == 1:
-		return "On it—digging in now."
+		return "Working on that now."
 	case hasStop:
-		return "Got it—stopping that now."
+		return "Stopping that now."
 	case hasSteer:
-		return "Got it—updating that now."
+		return "Updating that now."
 	case hasAnswer:
-		return "Got it—passing that along."
+		return "Passing that along."
 	case hasHold:
-		return "Noted—I'll check that next."
+		return "Noted—checking that next."
 	case hasRemember:
-		return "Got it—saved for later."
+		return "Saved."
 	case hasForget:
-		return "Got it—cleared that out."
+		return "Removed."
 	default:
-		return "On it—handling that now."
+		return "Handling that now."
 	}
 }
 
@@ -2226,7 +2300,7 @@ func (r *Runner) PostAssistantMessage(
 		if err != nil {
 			return err
 		}
-		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && conv.OwnerActorID != "" && scope.ActorID != conv.OwnerActorID {
+		if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID) {
 			return nori.ErrUnauthorized
 		}
 		if conv.Status == nori.ConversationArchived {
@@ -2315,7 +2389,7 @@ func (r *Runner) ListMessages(ctx context.Context, scope nori.Scope, conversatio
 			if uErr := json.Unmarshal(convRec.Payload, &conv); uErr != nil {
 				return fmt.Errorf("conversation: decode conversation %q: %w", convID, uErr)
 			}
-			if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && conv.OwnerActorID != "" && scope.ActorID != conv.OwnerActorID {
+			if conv.Audience == nori.AudiencePrivate && !scope.IsAdmin && (conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID) {
 				return nori.ErrUnauthorized
 			}
 		} else if !errors.Is(err, nori.ErrNotFound) {
@@ -2383,22 +2457,42 @@ func (r *Runner) evaluateDirectPermission(
 	args json.RawMessage,
 	tainted bool,
 ) (permissions.Decision, error) {
+	if r.cfg.Permissions != nil {
+		denied, _, err := r.cfg.Permissions.HasToolWideDeny(ctx, scope, tool)
+		if err != nil {
+			return "", err
+		}
+		if denied {
+			return permissions.DecisionDeny, nil
+		}
+	}
 	if r.cfg.Surface.PermissionEvaluator != nil {
 		res, err := r.cfg.Surface.PermissionEvaluator.Evaluate(ctx, nori.PermissionCheckRequest{
-			Scope:       scope,
-			Tool:        tool,
-			ToolName:    tool.Spec.Name,
-			CallID:      callID,
-			Step:        step,
-			EffectClass: tool.EffectClass,
-			Arguments:   args,
-			Tainted:     tainted,
+			Scope:          scope,
+			ConversationID: scope.ConversationID,
+			TurnID:         turnID,
+			Tool:           tool,
+			ToolName:       tool.Spec.Name,
+			CallID:         callID,
+			Step:           step,
+			EffectClass:    tool.EffectClass,
+			Arguments:      args,
+			Tainted:        tainted,
 		})
 		if err != nil {
 			return "", err
 		}
 		switch res.Decision {
 		case nori.PermissionAllow:
+			if res.RuleID != "" && r.cfg.Permissions != nil {
+				reserved, rErr := r.cfg.Permissions.ReserveRuleUsage(ctx, scope, res.RuleID)
+				if rErr != nil {
+					return "", rErr
+				}
+				if !reserved {
+					return permissions.DecisionAsk, nil
+				}
+			}
 			return permissions.DecisionAllow, nil
 		case nori.PermissionDeny:
 			return permissions.DecisionDeny, nil
@@ -2407,7 +2501,8 @@ func (r *Runner) evaluateDirectPermission(
 		}
 	}
 	if r.cfg.Permissions != nil {
-		return r.cfg.Permissions.Evaluate(ctx, scope, tool)
+		dec, _, err := r.cfg.Permissions.EvaluateAndReserve(ctx, scope, tool)
+		return dec, err
 	}
 	if tool.NeedsApproval {
 		return permissions.DecisionAsk, nil

@@ -430,7 +430,7 @@ func choosePromptForStep(
 	if err == nil && len(tasks) > 0 {
 		sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
 		for _, tk := range tasks {
-			if tk.Origin.ConversationID != sc.ConversationID || tk.Status.IsTerminal() {
+			if tk.Origin.ConversationID != sc.ConversationID || !tk.Status.IsActive() {
 				continue
 			}
 			if tk.Status == nori.TaskNeedsInput && tk.CurrentQuestion != nil {

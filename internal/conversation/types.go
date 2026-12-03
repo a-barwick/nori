@@ -124,7 +124,7 @@ func (h *defaultTaskCommandHandler) Dispatch(
 	taskID := h.runner.newID("task")
 	taskRun := nori.TaskRun{
 		ID:               taskID,
-		Title:            strings.TrimSpace(args.Title),
+		Title:            truncateTitle(args.Title),
 		ParentTaskID:     args.ForTaskID,
 		ParentQuestionID: args.QuestionID,
 		NamespaceID:      scope.NamespaceID,
@@ -212,7 +212,7 @@ func (h *defaultTaskCommandHandler) Steer(
 	if err := authorizeTaskCommand(scope, taskRun); err != nil {
 		return nori.TaskCommand{}, err
 	}
-	if taskRun.Status.IsTerminal() {
+	if !taskRun.Status.IsActive() {
 		return nori.TaskCommand{}, nori.ErrBusy
 	}
 	now := h.runner.now()
@@ -271,7 +271,7 @@ func (h *defaultTaskCommandHandler) Answer(
 	if err := authorizeTaskCommand(scope, taskRun); err != nil {
 		return nori.TaskCommand{}, err
 	}
-	if taskRun.Status.IsTerminal() {
+	if !taskRun.Status.IsActive() {
 		return nori.TaskCommand{}, nori.ErrBusy
 	}
 	if taskRun.CurrentQuestion == nil {
@@ -398,7 +398,7 @@ func (h *defaultTaskCommandHandler) Hold(
 	if err := authorizeTaskCommand(scope, taskRun); err != nil {
 		return nori.TaskHold{}, err
 	}
-	if taskRun.Status.IsTerminal() {
+	if !taskRun.Status.IsActive() {
 		return nori.TaskHold{}, nori.ErrBusy
 	}
 	now := h.runner.now()

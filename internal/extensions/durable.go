@@ -129,7 +129,14 @@ func InvokeDurable(
 				existing.Error = ""
 				existing.CompletedAt = nil
 				if len(bytes.TrimSpace(args)) > 0 {
-					existing.Arguments = cloneRawJSON(args)
+					newArgs := cloneRawJSON(args)
+					if len(existing.OriginalArguments) == 0 && len(existing.Arguments) > 0 && !bytes.Equal(existing.Arguments, newArgs) {
+						existing.OriginalArguments = cloneRawJSON(existing.Arguments)
+					}
+					existing.Arguments = newArgs
+				}
+				if len(existing.OriginalArguments) == 0 && len(bytes.TrimSpace(call.OriginalArguments)) > 0 && !bytes.Equal(call.OriginalArguments, existing.Arguments) {
+					existing.OriginalArguments = cloneRawJSON(call.OriginalArguments)
 				}
 				payload, err := json.Marshal(existing)
 				if err != nil {
@@ -182,7 +189,14 @@ func InvokeDurable(
 				existing.Error = ""
 				existing.CompletedAt = nil
 				if len(bytes.TrimSpace(args)) > 0 {
-					existing.Arguments = cloneRawJSON(args)
+					newArgs := cloneRawJSON(args)
+					if len(existing.OriginalArguments) == 0 && len(existing.Arguments) > 0 && !bytes.Equal(existing.Arguments, newArgs) {
+						existing.OriginalArguments = cloneRawJSON(existing.Arguments)
+					}
+					existing.Arguments = newArgs
+				}
+				if len(existing.OriginalArguments) == 0 && len(bytes.TrimSpace(call.OriginalArguments)) > 0 && !bytes.Equal(call.OriginalArguments, existing.Arguments) {
+					existing.OriginalArguments = cloneRawJSON(call.OriginalArguments)
 				}
 				payload, err := json.Marshal(existing)
 				if err != nil {
@@ -215,16 +229,22 @@ func InvokeDurable(
 			return err
 		}
 
+		origArgs := cloneRawJSON(call.OriginalArguments)
+		execArgs := cloneRawJSON(args)
+		if bytes.Equal(origArgs, execArgs) {
+			origArgs = nil
+		}
 		rec := nori.ToolCallRecord{
-			IdempotencyKey: key,
-			TaskID:         call.TaskID,
-			Step:           call.Step,
-			CallID:         call.CallID,
-			ToolName:       tool.Spec.Name,
-			EffectClass:    tool.EffectClass,
-			Arguments:      cloneRawJSON(args),
-			Status:         nori.ToolCallStarted,
-			CreatedAt:      now,
+			IdempotencyKey:    key,
+			TaskID:            call.TaskID,
+			Step:              call.Step,
+			CallID:            call.CallID,
+			ToolName:          tool.Spec.Name,
+			EffectClass:       tool.EffectClass,
+			OriginalArguments: origArgs,
+			Arguments:         execArgs,
+			Status:            nori.ToolCallStarted,
+			CreatedAt:         now,
 		}
 		payload, err := json.Marshal(rec)
 		if err != nil {

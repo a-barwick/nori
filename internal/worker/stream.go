@@ -15,7 +15,8 @@ import (
 const (
 	eventStreamBatchLimit   = 128
 	eventStreamFallbackPoll = 100 * time.Millisecond
-	ephemeralSubBufferSize  = 256
+	ephemeralSubBufferSize  = 1024
+	maxTrackedTurns         = 512
 )
 
 type streamSub struct {
@@ -29,15 +30,46 @@ type streamSub struct {
 // token.delta chunks with Seq == 0) to active ReplayAndStream subscribers
 // without persisting rows into nori_events.
 type StreamBroker struct {
-	mu     sync.RWMutex
-	nextID uint64
-	subs   map[uint64]*streamSub
+	mu         sync.RWMutex
+	nextID     uint64
+	subs       map[uint64]*streamSub
+	subChanged chan struct{}
 }
 
 // NewStreamBroker constructs an empty in-memory StreamBroker.
 func NewStreamBroker() *StreamBroker {
 	return &StreamBroker{
-		subs: make(map[uint64]*streamSub),
+		subs:       make(map[uint64]*streamSub),
+		subChanged: make(chan struct{}),
+	}
+}
+
+func (b *StreamBroker) notifySubChangeLocked() {
+	if b.subChanged != nil {
+		close(b.subChanged)
+	}
+	b.subChanged = make(chan struct{})
+}
+
+// WaitSubscribers blocks until at least minCount active subscribers are
+// registered on b or ctx is cancelled.
+func (b *StreamBroker) WaitSubscribers(ctx context.Context, minCount int) error {
+	if b == nil || minCount <= 0 {
+		return nil
+	}
+	for {
+		b.mu.RLock()
+		if len(b.subs) >= minCount {
+			b.mu.RUnlock()
+			return nil
+		}
+		ch := b.subChanged
+		b.mu.RUnlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
 	}
 }
 
@@ -84,6 +116,7 @@ func (b *StreamBroker) Subscribe(scope nori.Scope, conversationID string) (<-cha
 	b.nextID++
 	id := b.nextID
 	b.subs[id] = sub
+	b.notifySubChangeLocked()
 	b.mu.Unlock()
 
 	var once sync.Once
@@ -91,6 +124,7 @@ func (b *StreamBroker) Subscribe(scope nori.Scope, conversationID string) (<-cha
 		once.Do(func() {
 			b.mu.Lock()
 			delete(b.subs, id)
+			b.notifySubChangeLocked()
 			b.mu.Unlock()
 		})
 	}
@@ -102,6 +136,7 @@ func (b *StreamBroker) Subscribe(scope nori.Scope, conversationID string) (<-cha
 // merged with live in-memory ephemeral events (Seq == 0) from StreamBroker.
 type EventStream struct {
 	store  store.Store
+	mu     sync.RWMutex
 	broker *StreamBroker
 }
 
@@ -124,7 +159,19 @@ func (es *EventStream) SetBroker(broker *StreamBroker) {
 	if es == nil {
 		return
 	}
+	es.mu.Lock()
 	es.broker = broker
+	es.mu.Unlock()
+}
+
+func (es *EventStream) getBroker() *StreamBroker {
+	if es == nil {
+		return nil
+	}
+	es.mu.RLock()
+	b := es.broker
+	es.mu.RUnlock()
+	return b
 }
 
 // ReplayAndStream subscribes to lightweight event notifications BEFORE reading
@@ -178,20 +225,26 @@ func (es *EventStream) ReplayAndStream(
 	}
 
 	var ephemeralCh <-chan nori.Event
-	if es.broker != nil {
+	if broker := es.getBroker(); broker != nil {
 		var unsub func()
-		ephemeralCh, unsub = es.broker.Subscribe(scope, conversationID)
+		ephemeralCh, unsub = broker.Subscribe(scope, conversationID)
 		defer unsub()
 	}
 
 	allowConversation := func(convID string) (bool, error) {
-		if scope.IsAdmin || convID == "" {
+		if scope.IsAdmin {
 			return true, nil
+		}
+		if convID == "" {
+			return false, nil
 		}
 		if allowed, cached := convAuthCache[convID]; cached {
 			return allowed, nil
 		}
-		allowed := true
+		// Fail CLOSED when conversation row is not found (Postgres RLS hides
+		// another actor's private conversation record as not-found). Do not
+		// cache not-found so conversations created later remain streamable.
+		allowed := false
 		err := es.store.WithTx(ctx, scope, func(tx store.Tx) error {
 			ok, found, txErr := checkConversationAccessTx(ctx, tx, scope, convID)
 			if txErr != nil {
@@ -204,6 +257,61 @@ func (es *EventStream) ReplayAndStream(
 			return nil
 		})
 		return allowed, err
+	}
+
+	completedTurns := make(map[string]bool)
+	markTurnSettled := func(turnID string) {
+		if turnID == "" {
+			return
+		}
+		if len(completedTurns) >= maxTrackedTurns {
+			clear(completedTurns)
+		}
+		completedTurns[turnID] = true
+	}
+
+	deliverEphemeral := func(ev nori.Event) error {
+		if ev.NamespaceID != scope.NamespaceID || ev.AgentID != scope.AgentID {
+			return nil
+		}
+		if conversationID != "" && ev.ConversationID != "" && ev.ConversationID != conversationID {
+			return nil
+		}
+		if ev.Kind == "token.delta" && ev.TurnID != "" && completedTurns[ev.TurnID] {
+			return nil
+		}
+		allowed, authErr := allowConversation(ev.ConversationID)
+		if authErr != nil {
+			return authErr
+		}
+		if !allowed {
+			if conversationID != "" {
+				return nori.ErrUnauthorized
+			}
+			return nil
+		}
+		ev.Seq = 0
+		return onEvent(ev)
+	}
+
+	drainEphemeralPending := func() error {
+		if ephemeralCh == nil {
+			return nil
+		}
+		for {
+			select {
+			case ev, ok := <-ephemeralCh:
+				if !ok {
+					ephemeralCh = nil
+					return nil
+				}
+				if err := deliverEphemeral(ev); err != nil {
+					return err
+				}
+			default:
+				return nil
+			}
+		}
 	}
 
 	cursor := lastEventID
@@ -269,6 +377,9 @@ func (es *EventStream) ReplayAndStream(
 					if err := onEvent(ev); err != nil {
 						return err
 					}
+					if ev.TurnID != "" && (ev.Kind == "turn.completed" || ev.Kind == "turn.failed" || ev.Kind == "turn.cancelled") {
+						markTurnSettled(ev.TurnID)
+					}
 				}
 				if maxSeq > cursor {
 					cursor = maxSeq
@@ -297,27 +408,13 @@ func (es *EventStream) ReplayAndStream(
 				ephemeralCh = nil
 				continue
 			}
-			if ev.NamespaceID != scope.NamespaceID || ev.AgentID != scope.AgentID {
-				continue
-			}
-			if conversationID != "" && ev.ConversationID != "" && ev.ConversationID != conversationID {
-				continue
-			}
-			allowed, authErr := allowConversation(ev.ConversationID)
-			if authErr != nil {
-				return authErr
-			}
-			if !allowed {
-				if conversationID != "" {
-					return nori.ErrUnauthorized
-				}
-				continue
-			}
-			ev.Seq = 0
-			if err := onEvent(ev); err != nil {
+			if err := deliverEphemeral(ev); err != nil {
 				return err
 			}
 		case notif, ok := <-notifyCh:
+			if err := drainEphemeralPending(); err != nil {
+				return err
+			}
 			if !ok {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -340,6 +437,9 @@ func (es *EventStream) ReplayAndStream(
 				return err
 			}
 		case <-ticker.C:
+			if err := drainEphemeralPending(); err != nil {
+				return err
+			}
 			if err := drain(); err != nil {
 				return err
 			}
@@ -351,7 +451,7 @@ func checkConversationAccessTx(ctx context.Context, tx store.Tx, scope nori.Scop
 	rec, err := tx.GetRecord(ctx, store.KindConversation, conversationID)
 	if err != nil {
 		if errors.Is(err, nori.ErrNotFound) {
-			return true, false, nil
+			return false, false, nil
 		}
 		return false, false, err
 	}
@@ -370,7 +470,7 @@ func canAccessConversation(scope nori.Scope, conv nori.Conversation) bool {
 		if scope.Audience == nori.AudienceShared {
 			return false
 		}
-		if conv.OwnerActorID != "" && scope.ActorID != conv.OwnerActorID {
+		if conv.OwnerActorID == "" || scope.ActorID == "" || scope.ActorID != conv.OwnerActorID {
 			return false
 		}
 	}

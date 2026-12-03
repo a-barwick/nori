@@ -52,6 +52,10 @@ type FormattingConfig struct {
 	// assistant prose during turn settlement, task completion, and host-posted
 	// assistant messages without coupling nori to host-specific markup syntax.
 	ExtractParts func(text string) (cleanText string, parts []json.RawMessage) `json:"-"`
+	// FallbackToolAck optionally formats a brief acknowledgment when a model
+	// emits non-silent outer tool calls with empty text and those tool calls
+	// succeed. When nil, the engine uses a neutral default acknowledgment.
+	FallbackToolAck func(toolNames []string) string `json:"-"`
 }
 
 // ModelResolver resolves the model client, billing source, credentials, and
@@ -92,14 +96,15 @@ type TurnObserver interface {
 
 // ToolCallContext provides deterministic execution metadata to an Extension tool.
 type ToolCallContext struct {
-	Scope          Scope       `json:"scope"`
-	TaskID         string      `json:"task_id"`
-	Step           int         `json:"step"`
-	CallID         string      `json:"call_id"`
-	IdempotencyKey string      `json:"idempotency_key"`
-	EffectClass    EffectClass `json:"effect_class"`
-	Tainted        bool        `json:"tainted"`
-	Now            time.Time   `json:"now"`
+	Scope             Scope           `json:"scope"`
+	TaskID            string          `json:"task_id"`
+	Step              int             `json:"step"`
+	CallID            string          `json:"call_id"`
+	IdempotencyKey    string          `json:"idempotency_key"`
+	EffectClass       EffectClass     `json:"effect_class"`
+	Tainted           bool            `json:"tainted"`
+	OriginalArguments json.RawMessage `json:"original_arguments,omitempty"`
+	Now               time.Time       `json:"now"`
 
 	partEmitter func(json.RawMessage)
 }
@@ -195,15 +200,17 @@ const (
 // PermissionCheckRequest supplies context for evaluating whether an extension
 // tool invocation is allowed, denied, or requires user approval/input.
 type PermissionCheckRequest struct {
-	Scope       Scope           `json:"scope"`
-	Task        TaskRun         `json:"task"`
-	Tool        ExtensionTool   `json:"-"`
-	ToolName    string          `json:"tool_name"`
-	CallID      string          `json:"call_id"`
-	Step        int             `json:"step"`
-	EffectClass EffectClass     `json:"effect_class"`
-	Arguments   json.RawMessage `json:"arguments,omitempty"`
-	Tainted     bool            `json:"tainted,omitempty"`
+	Scope          Scope           `json:"scope"`
+	Task           TaskRun         `json:"task"`
+	ConversationID string          `json:"conversation_id,omitempty"`
+	TurnID         string          `json:"turn_id,omitempty"`
+	Tool           ExtensionTool   `json:"-"`
+	ToolName       string          `json:"tool_name"`
+	CallID         string          `json:"call_id"`
+	Step           int             `json:"step"`
+	EffectClass    EffectClass     `json:"effect_class"`
+	Arguments      json.RawMessage `json:"arguments,omitempty"`
+	Tainted        bool            `json:"tainted,omitempty"`
 }
 
 // PermissionCheckResult is returned by Surface.PermissionEvaluator to allow,

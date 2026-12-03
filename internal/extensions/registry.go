@@ -26,6 +26,32 @@ func NewRegistry(exts ...nori.Extension) *Registry {
 	return &Registry{extensions: clean}
 }
 
+// reservedCoreToolNames lists outer and inner runtime tool names that host
+// extensions may not shadow.
+var reservedCoreToolNames = map[string]bool{
+	"dispatch":          true,
+	"steer":             true,
+	"answer":            true,
+	"stop":              true,
+	"hold":              true,
+	"react":             true,
+	"remember":          true,
+	"forget":            true,
+	"complete":          true,
+	"request_input":     true,
+	"request_work":      true,
+	"capability_load":   true,
+	"compose":           true,
+	"operation_read":    true,
+	"task_history_read": true,
+	"conversation_read": true,
+	"conversation_find": true,
+	"upload_inspect":    true,
+	"upload_read_text":  true,
+	"result_list":       true,
+	"result_read":       true,
+}
+
 // ResolveTools collects all tools across registered extensions for scope,
 // validates unique non-empty names and valid EffectClass values, and returns
 // them deterministically sorted by Spec.Name.
@@ -47,6 +73,9 @@ func (r *Registry) ResolveTools(ctx context.Context, scope nori.Scope) ([]nori.E
 			name := strings.TrimSpace(tool.Spec.Name)
 			if name == "" {
 				return nil, fmt.Errorf("extensions(%s): %w: empty tool name", extName, nori.ErrInvalidID)
+			}
+			if reservedCoreToolNames[name] {
+				return nil, fmt.Errorf("extensions(%s): %w: tool name %q is reserved by core runtime", extName, nori.ErrInvalidID, name)
 			}
 			tool.Spec.Name = name
 

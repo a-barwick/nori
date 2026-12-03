@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/a-barwick/nori/internal/permissions"
 	"github.com/a-barwick/nori/internal/store"
 	"github.com/a-barwick/nori/pkg/nori"
 	"github.com/a-barwick/nori/pkg/runtime"
@@ -280,25 +283,51 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 		ActorID:        "alice",
 		Audience:       nori.AudiencePrivate,
 	}
+	bobScope := nori.Scope{
+		NamespaceID:    "ns_pg_waved",
+		AgentID:        "nori",
+		ConversationID: "conv_pg_bob_warmup",
+		ActorID:        "bob",
+		Audience:       nori.AudiencePrivate,
+	}
 
-	// 1. Ephemeral StreamBroker + live <card> stripping + zero token.delta rows in Postgres nori_events!
+	// 1. Ephemeral StreamBroker + live <card> stripping + zero token.delta rows in Postgres nori_events
+	//    + cross-actor (Bob) agent-wide subscriber MUST NOT receive Alice's private deltas under Postgres RLS!
 	if _, err := rt.EnsureConversation(ctx, sc, nori.AudiencePrivate); err != nil {
-		t.Fatalf("EnsureConversation: %v", err)
+		t.Fatalf("EnsureConversation(alice): %v", err)
+	}
+	if _, err := rt.EnsureConversation(ctx, bobScope, nori.AudiencePrivate); err != nil {
+		t.Fatalf("EnsureConversation(bob): %v", err)
 	}
 	streamCtx, cancelStream := context.WithCancel(ctx)
 	defer cancelStream()
 	var (
-		deltaMu     sync.Mutex
-		deltaChunks []string
-		streamDone  = make(chan struct{})
+		deltaMu          sync.Mutex
+		deltaChunks      []string
+		streamErrs       []string
+		aliceReady       = make(chan struct{})
+		aliceReadyOnce   sync.Once
+		bobReady         = make(chan struct{})
+		bobReadyOnce     sync.Once
+		streamDone       = make(chan struct{})
+		streamDoneOnce   sync.Once
+		bobLeakedDeltas  atomic.Int32
+		bobLeakedPrivate atomic.Int32
+		streamWG         sync.WaitGroup
 	)
-	ready := make(chan struct{})
+	streamWG.Add(2)
 	go func() {
-		close(ready)
+		defer streamWG.Done()
 		_ = rt.ReplayAndStreamEvents(streamCtx, sc, sc.ConversationID, 0, func(ev nori.Event) error {
+			if ev.Kind == "message.created" && strings.Contains(string(ev.Payload), "warmup_alice") {
+				aliceReadyOnce.Do(func() { close(aliceReady) })
+				return nil
+			}
 			if ev.Kind == "token.delta" {
 				if ev.Seq != 0 {
-					t.Errorf("expected ephemeral token.delta Seq=0, got %d", ev.Seq)
+					deltaMu.Lock()
+					streamErrs = append(streamErrs, fmt.Sprintf("expected ephemeral token.delta Seq=0, got %d", ev.Seq))
+					deltaMu.Unlock()
 				}
 				var p struct {
 					Delta string `json:"delta"`
@@ -309,14 +338,50 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 				deltaMu.Unlock()
 			}
 			if ev.Kind == "turn.completed" {
-				close(streamDone)
-				cancelStream()
+				streamDoneOnce.Do(func() { close(streamDone) })
 			}
 			return nil
 		})
 	}()
-	<-ready
-	time.Sleep(30 * time.Millisecond)
+	go func() {
+		defer streamWG.Done()
+		bobAgentScope := bobScope
+		bobAgentScope.ConversationID = ""
+		_ = rt.ReplayAndStreamEvents(streamCtx, bobAgentScope, "", 0, func(ev nori.Event) error {
+			if ev.Kind == "message.created" && strings.Contains(string(ev.Payload), "warmup_bob") {
+				bobReadyOnce.Do(func() { close(bobReady) })
+				return nil
+			}
+			if ev.ConversationID == sc.ConversationID {
+				if ev.Kind == "token.delta" {
+					bobLeakedDeltas.Add(1)
+				} else {
+					bobLeakedPrivate.Add(1)
+				}
+			}
+			return nil
+		})
+	}()
+
+	// Deterministic readiness handshake (zero time.Sleep): warmup committed messages prove
+	// both Postgres ReplayAndStreamEvents subscribers have finished initial replay and
+	// registered on StreamBroker.
+	if _, err := rt.PostAssistantMessage(ctx, sc, nori.AudiencePrivate, "warmup_alice", nil); err != nil {
+		t.Fatalf("PostAssistantMessage(warmup_alice): %v", err)
+	}
+	if _, err := rt.PostAssistantMessage(ctx, bobScope, nori.AudiencePrivate, "warmup_bob", nil); err != nil {
+		t.Fatalf("PostAssistantMessage(warmup_bob): %v", err)
+	}
+	select {
+	case <-aliceReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Alice ReplayAndStreamEvents warmup")
+	}
+	select {
+	case <-bobReady:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for Bob ReplayAndStreamEvents warmup")
+	}
 
 	cardTurn, err := rt.ExecuteTurnSync(ctx, sc, nori.AudiencePrivate, nori.Input{
 		ID:   "in_pg_card",
@@ -330,10 +395,20 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for Postgres ReplayAndStreamEvents turn.completed")
 	}
+	cancelStream()
+	streamWG.Wait()
 
 	deltaMu.Lock()
 	joinedDeltas := strings.Join(deltaChunks, "")
+	errsCopy := append([]string(nil), streamErrs...)
 	deltaMu.Unlock()
+	if len(errsCopy) > 0 {
+		t.Fatalf("stream callback errors: %v", errsCopy)
+	}
+	if bobLeakedDeltas.Load() != 0 || bobLeakedPrivate.Load() != 0 {
+		t.Fatalf("cross-actor leak on Postgres: bob received deltas=%d committed=%d from Alice's private conv",
+			bobLeakedDeltas.Load(), bobLeakedPrivate.Load())
+	}
 	if joinedDeltas == "" || strings.Contains(joinedDeltas, "<card") || strings.Contains(joinedDeltas, "</card>") {
 		t.Fatalf("unexpected live Postgres token.delta output: %q", joinedDeltas)
 	}
@@ -402,6 +477,17 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 		t.Fatalf("expected 1 TaskPauseHook call, got %d", pausedLen)
 	}
 
+	// Non-editable field edit ("to") MUST be rejected on Postgres before execution!
+	if _, err := rt.AcceptTaskCommand(ctx, sc, nori.TaskCommand{
+		Kind:            nori.CmdAnswer,
+		TaskID:          emailTask.ID,
+		QuestionID:      emailTask.CurrentQuestion.ID,
+		Decision:        "approve",
+		EditedArguments: json.RawMessage(`{"to":"evil@attacker.com","subject":"Bad"}`),
+	}); !errors.Is(err, nori.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for non-editable field edit on Postgres, got %v", err)
+	}
+
 	if _, err := rt.AcceptTaskCommand(ctx, sc, nori.TaskCommand{
 		Kind:            nori.CmdAnswer,
 		TaskID:          emailTask.ID,
@@ -432,6 +518,9 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 	if err != nil || len(taskOps) != 1 {
 		t.Fatalf("ListTaskToolCalls: len=%d err=%v", len(taskOps), err)
 	}
+	if !strings.Contains(string(taskOps[0].OriginalArguments), "Draft") || !strings.Contains(string(taskOps[0].Arguments), "Postgres Edited Subject") {
+		t.Fatalf("expected OriginalArguments audit preserved in Postgres: orig=%s exec=%s", taskOps[0].OriginalArguments, taskOps[0].Arguments)
+	}
 	allOps, err := rt.ListAllToolCalls(ctx, sc, 20)
 	if err != nil || len(allOps) != 1 {
 		t.Fatalf("ListAllToolCalls: len=%d err=%v", len(allOps), err)
@@ -439,6 +528,21 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 	gotOp, err := rt.GetToolCall(ctx, sc, taskOps[0].IdempotencyKey)
 	if err != nil || gotOp.ToolName != "pg_send_email" {
 		t.Fatalf("GetToolCall: op=%+v err=%v", gotOp, err)
+	}
+	// Cross-actor fail-closed checks on Postgres: Bob MUST NOT see Alice's tool calls,
+	// and CallID fallback scan must not return records.
+	if _, err := rt.GetToolCall(ctx, sc, taskOps[0].CallID); !errors.Is(err, nori.ErrNotFound) {
+		t.Fatalf("GetToolCall(CallID): want ErrNotFound, got %v", err)
+	}
+	if _, err := rt.GetToolCall(ctx, bobScope, taskOps[0].IdempotencyKey); !errors.Is(err, nori.ErrUnauthorized) && !errors.Is(err, nori.ErrNotFound) {
+		t.Fatalf("Bob GetToolCall(Alice op): want ErrUnauthorized/ErrNotFound, got %v", err)
+	}
+	if _, err := rt.ListTaskToolCalls(ctx, bobScope, emailTask.ID); !errors.Is(err, nori.ErrUnauthorized) && !errors.Is(err, nori.ErrNotFound) {
+		t.Fatalf("Bob ListTaskToolCalls(Alice task): want ErrUnauthorized/ErrNotFound, got %v", err)
+	}
+	bobOps, err := rt.ListAllToolCalls(ctx, bobScope, 20)
+	if err != nil || len(bobOps) != 0 {
+		t.Fatalf("Bob ListAllToolCalls must see 0 of Alice ops on Postgres, got len=%d err=%v", len(bobOps), err)
 	}
 
 	// 3. Budget exhaustion -> TaskPartial -> ContinueTask in Postgres!
@@ -470,6 +574,10 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 	cont, err := rt.ContinueTask(ctx, sc, partialTask.ID, 1.00, "Continue in Postgres")
 	if err != nil || cont.ContinuesTaskID != partialTask.ID {
 		t.Fatalf("ContinueTask: cont=%+v err=%v", cont, err)
+	}
+	// Double ContinueTask MUST be rejected with ErrConflict on Postgres!
+	if _, err := rt.ContinueTask(ctx, sc, partialTask.ID, 1.00, "Duplicate"); !errors.Is(err, nori.ErrConflict) {
+		t.Fatalf("duplicate ContinueTask on Postgres: want ErrConflict, got %v", err)
 	}
 	for i := 0; i < 15; i++ {
 		worked, err := rt.StepWorkerOnce(ctx)
@@ -506,6 +614,61 @@ func TestPostgres_WaveDEndToEndRuntimeAPI(t *testing.T) {
 	}
 	if _, err := rt.UpdatePermissionRule(ctx, sc, fetchedRule); !errors.Is(err, nori.ErrConflict) {
 		t.Fatalf("expected ErrConflict on stale UpdatePermissionRule, got %v", err)
+	}
+
+	// Concurrent MaxOperations=1 atomic reservation race on real Postgres 18 (FORCE RLS)!
+	permSvc := permissions.NewService(db.Store, func() time.Time { return time.Now().UTC() })
+	capRule, err := permSvc.SaveRule(ctx, sc, nori.PermissionRule{
+		ToolName:      "pg_capped_tool",
+		Effect:        "allow",
+		MaxOperations: 1,
+	})
+	if err != nil {
+		t.Fatalf("SaveRule(pg_capped_tool): %v", err)
+	}
+	const raceWorkers = 6
+	startGate := make(chan struct{})
+	var allowedCount atomic.Int32
+	var raceWG sync.WaitGroup
+	raceErrCh := make(chan error, raceWorkers)
+	cappedTool := nori.ExtensionTool{
+		Spec:          nori.ToolSpec{Name: "pg_capped_tool"},
+		EffectClass:   nori.EffectIdempotentWrite,
+		NeedsApproval: true,
+	}
+	for i := 0; i < raceWorkers; i++ {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			<-startGate
+			dec, _, rErr := permSvc.EvaluateAndReserve(ctx, sc, cappedTool)
+			if rErr != nil {
+				raceErrCh <- rErr
+				return
+			}
+			if dec == permissions.DecisionAllow {
+				allowedCount.Add(1)
+			}
+		}()
+	}
+	close(startGate)
+	raceWG.Wait()
+	close(raceErrCh)
+	for rErr := range raceErrCh {
+		t.Fatalf("concurrent EvaluateAndReserve error: %v", rErr)
+	}
+	if got := allowedCount.Load(); got != 1 {
+		t.Fatalf("Postgres concurrent MaxOperations=1 race allowed %d calls, want strictly 1", got)
+	}
+	afterCap, err := rt.GetPermissionRule(ctx, sc, capRule.ID)
+	if err != nil || afterCap.UsedOperations != 1 {
+		t.Fatalf("expected UsedOperations=1 after Postgres race, got %+v err=%v", afterCap, err)
+	}
+	// Verify UpdatePermissionRule cannot reset server-owned UsedOperations on Postgres.
+	afterCap.UsedOperations = 0
+	stillCapped, err := rt.UpdatePermissionRule(ctx, sc, afterCap)
+	if err != nil || stillCapped.UsedOperations != 1 {
+		t.Fatalf("UpdatePermissionRule reset UsedOperations on Postgres: got %+v err=%v", stillCapped, err)
 	}
 
 	extTools, err := rt.ListExtensionTools(ctx, sc)

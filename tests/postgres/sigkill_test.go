@@ -525,6 +525,25 @@ func (r *helperModelResolver) ResolveModel(_ context.Context, _ nori.ModelTarget
 
 // TestSplitNodeHelperProcess is re-executed via os.Executable() as a separate
 // OS process acting as either "api" or "worker" against real cold Postgres 18.
+type helperPermEvaluator struct {
+	mode string
+}
+
+func (e *helperPermEvaluator) Evaluate(_ context.Context, req nori.PermissionCheckRequest) (nori.PermissionCheckResult, error) {
+	if e.mode == "ask" && req.ToolName == pgToolIdemWrite {
+		return nori.PermissionCheckResult{
+			Decision:     nori.PermissionAsk,
+			Reason:       "approval",
+			Kind:         "approval",
+			Prompt:       "Approve recovery replay of pg_idem_write?",
+			InputType:    "confirm",
+			ActionDigest: "act_sigkill_eval_1",
+			Metadata:     json.RawMessage(`{"editable_fields":["note"]}`),
+		}, nil
+	}
+	return nori.PermissionCheckResult{Decision: nori.PermissionAllow}, nil
+}
+
 func TestSplitNodeHelperProcess(t *testing.T) {
 	if os.Getenv("NORI_SPLIT_HELPER") != "1" {
 		return
@@ -562,6 +581,9 @@ func TestSplitNodeHelperProcess(t *testing.T) {
 		QuotaGate:     usage.NewQuotaGate(st, nowFn),
 		TurnObservers: []nori.TurnObserver{&helperTurnObserver{coordURL: coordURL}},
 		Extensions:    []nori.Extension{&helperExtension{coordURL: coordURL}},
+	}
+	if evalMode := strings.TrimSpace(os.Getenv("NORI_HELPER_PERM_EVAL")); evalMode != "" {
+		surface.PermissionEvaluator = &helperPermEvaluator{mode: evalMode}
 	}
 
 	guard := llmguard.New(llmguard.Config{
@@ -716,7 +738,7 @@ type workerProc struct {
 	done   chan error
 }
 
-func startWorkerProcess(t *testing.T, appURL, coordURL, ns, agent, workerID string) *workerProc {
+func startWorkerProcess(t *testing.T, appURL, coordURL, ns, agent, workerID string, extraEnv ...string) *workerProc {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -732,6 +754,7 @@ func startWorkerProcess(t *testing.T, appURL, coordURL, ns, agent, workerID stri
 		"NORI_HELPER_NS="+ns,
 		"NORI_HELPER_AGENT="+agent,
 	)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	wp := &workerProc{
 		cmd:  cmd,
 		done: make(chan error, 1),
@@ -1087,6 +1110,70 @@ func TestPostgresSplitRole_SIGKILLCrashRecovery(t *testing.T) {
 		}
 		if blockedTask.Status != nori.TaskNeedsInput || blockedTask.CurrentQuestion == nil {
 			t.Fatalf("expected TaskNeedsInput requesting confirmation, got status=%s q=%+v", blockedTask.Status, blockedTask.CurrentQuestion)
+		}
+	})
+
+	// =========================================================================
+	// Checkpoint 2C: Mid-tool SIGKILL recovery MUST enforce PermissionEvaluator
+	// =========================================================================
+	t.Run("MidToolSIGKILL_PermissionEvaluatorRecovery", func(t *testing.T) {
+		ns := "ns_sigkill_permeval"
+		scope := scopeFor(ns)
+		convID := "conv_mid_tool_permeval"
+		coord.SetCrashMode("mid_tool_idem")
+
+		beforeCount := len(coord.IdemKeys())
+		w1 := startWorkerProcess(t, db.AppURL, coord.URL(), ns, agent, "worker_pe_1")
+		_ = runAPIEnqueue(t, db.AppURL, coord.URL(), ns, agent, convID, actor, "Run idem [pg:mid_tool_idem]")
+
+		// Wait for ToolCallStarted to commit and tool handler to hit coordinator -> SIGKILL worker #1!
+		coord.WaitCheckpoint(t, "mid_tool_idem", 10*time.Second)
+		w1.SIGKILLAndVerify(t)
+
+		afterKillCount := len(coord.IdemKeys())
+		if afterKillCount != beforeCount+1 {
+			t.Fatalf("expected 1 pg_idem_write call before SIGKILL, got %d", afterKillCount-beforeCount)
+		}
+
+		time.Sleep(shortLeaseTTL + 200*time.Millisecond)
+
+		// Fresh worker #2 runs with PermissionEvaluator returning PermissionAsk + ActionDigest + Metadata.
+		// Recovery MUST consult PermissionEvaluator, MUST NOT auto-replay pg_idem_write, and MUST pause!
+		w2 := startWorkerProcess(t, db.AppURL, coord.URL(), ns, agent, "worker_pe_2", "NORI_HELPER_PERM_EVAL=ask")
+		defer w2.KillAndWait()
+
+		var pausedTask nori.TaskRun
+		pollUntil(t, 15*time.Second, "permission evaluator pause on SIGKILL recovery", func() (bool, error) {
+			var found bool
+			err := db.Store.WithTx(context.Background(), scope, func(tx store.Tx) error {
+				recs, err := tx.ListRecords(context.Background(), store.ListRecordsOpts{Kind: store.KindTask, Limit: 100})
+				if err != nil {
+					return err
+				}
+				for _, rec := range recs {
+					var tk nori.TaskRun
+					if err := json.Unmarshal(rec.Payload, &tk); err != nil {
+						return err
+					}
+					if tk.Origin.ConversationID == convID && tk.Status == nori.TaskNeedsInput && tk.CurrentQuestion != nil {
+						pausedTask = tk
+						found = true
+					}
+				}
+				return nil
+			})
+			return found, err
+		})
+
+		time.Sleep(250 * time.Millisecond)
+		if got := len(coord.IdemKeys()); got != afterKillCount {
+			t.Fatalf("SIGKILL recovery bypassed PermissionEvaluator and replayed pg_idem_write (%d -> %d)", afterKillCount, got)
+		}
+		if pausedTask.CurrentQuestion == nil || pausedTask.CurrentQuestion.ActionDigest != "act_sigkill_eval_1" {
+			t.Fatalf("SIGKILL recovery lost PermissionEvaluator ActionDigest: q=%+v", pausedTask.CurrentQuestion)
+		}
+		if !strings.Contains(string(pausedTask.CurrentQuestion.Metadata), "editable_fields") {
+			t.Fatalf("SIGKILL recovery lost PermissionEvaluator Metadata: %s", string(pausedTask.CurrentQuestion.Metadata))
 		}
 	})
 

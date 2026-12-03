@@ -116,10 +116,7 @@ func (p *Pool) StepOnce(ctx context.Context) (bool, error) {
 		if runErr != nil {
 			return didWork, runErr
 		}
-		drained, outErr := p.DrainOutboxOnce(ctx, scope)
-		if outErr != nil {
-			return didWork || drained > 0, outErr
-		}
+		drained := p.tryDrainOutboxLeased(ctx, scope)
 		return didWork || drained > 0, nil
 
 	case strings.HasPrefix(claim.LaneKey, "task:"):
@@ -132,10 +129,7 @@ func (p *Pool) StepOnce(ctx context.Context) (bool, error) {
 		if stepErr != nil {
 			return didWork, stepErr
 		}
-		drained, outErr := p.DrainOutboxOnce(ctx, scope)
-		if outErr != nil {
-			return didWork || drained > 0, outErr
-		}
+		drained := p.tryDrainOutboxLeased(ctx, scope)
 		return didWork || drained > 0, nil
 
 	case claim.LaneKey == nori.ConsolidateLane():
@@ -168,6 +162,41 @@ func (p *Pool) clearLaneWake(ctx context.Context, scope nori.Scope, laneKey, lea
 		}
 		return tx.ClearWake(ctx, laneKey)
 	})
+}
+
+// tryDrainOutboxLeased drains pending outbox rows ONLY when TurnObservers are
+// registered and under an acquired outbox lane lease, so concurrent workers
+// never double-deliver and observer/drain errors never fail an already-committed
+// conversation or task step.
+func (p *Pool) tryDrainOutboxLeased(ctx context.Context, scope nori.Scope) int {
+	if len(p.cfg.Surface.TurnObservers) == 0 || ctx.Err() != nil {
+		return 0
+	}
+	now := p.now()
+	var leaseToken string
+	var acquired bool
+	_ = p.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+		l, err := tx.AcquireLease(ctx, outboxLaneKey, p.cfg.WorkerID, now, p.cfg.LeaseTTL)
+		if err != nil {
+			return err
+		}
+		leaseToken = l.Token
+		acquired = true
+		return nil
+	})
+	if !acquired {
+		return 0
+	}
+	defer func() {
+		if ctx.Err() != nil {
+			return
+		}
+		_ = p.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
+			return tx.ReleaseLease(ctx, outboxLaneKey, leaseToken)
+		})
+	}()
+	drained, _ := p.DrainOutboxOnce(ctx, scope)
+	return drained
 }
 
 // DrainOutboxOnce claims up to 32 ready nori_outbox rows for scope, dispatches

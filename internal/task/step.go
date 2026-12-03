@@ -167,17 +167,37 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 							(tr.CurrentQuestion.Kind == "approval" || tr.CurrentQuestion.ToolName != "")))
 				if isPausedApproval {
 					pCopy := *st.PausedTool
-					if len(cmd.EditedArguments) > 0 && json.Valid(cmd.EditedArguments) {
-						pCopy.Arguments = mergeEditedArguments(pCopy.Arguments, cmd.EditedArguments)
+					origArgs := pCopy.OriginalArguments
+					if len(bytes.TrimSpace(origArgs)) == 0 {
+						origArgs = cloneRawJSON(pCopy.Arguments)
+					}
+					pCopy.OriginalArguments = origArgs
+					if !pCopy.HasEditableFields && tr.CurrentQuestion != nil && len(tr.CurrentQuestion.Metadata) > 0 {
+						if ef, ok := extractEditableFields(tr.CurrentQuestion.Metadata); ok {
+							pCopy.EditableFields = ef
+							pCopy.HasEditableFields = true
+						}
+					}
+					if strings.TrimSpace(cmd.Decision) != "" {
+						approvalGranted = isApprovalDecisionGranted(cmd.Decision)
+					} else {
+						approvalGranted = isApprovalGranted(cmd.Text)
+					}
+					if approvalGranted && len(cmd.EditedArguments) > 0 && json.Valid(cmd.EditedArguments) {
+						merged := mergeEditedArguments(origArgs, cmd.EditedArguments)
+						if !canonicalJSONEqual(origArgs, merged) {
+							if pCopy.HasEditableFields {
+								if badField := findDisallowedEditedField(origArgs, merged, pCopy.EditableFields); badField != "" {
+									pCopy.EditViolation = fmt.Sprintf("edited arguments modified non-editable field %q", badField)
+								}
+							}
+							pCopy.Arguments = merged
+							pCopy.ArgsEdited = true
+						}
 					}
 					resumePausedTool = &pCopy
 					st.PausedTool = nil
 					hasApprovalAnswer = true
-					if strings.TrimSpace(cmd.Decision) != "" {
-						approvalGranted = isApprovalGranted(cmd.Decision)
-					} else {
-						approvalGranted = isApprovalGranted(cmd.Text)
-					}
 				} else {
 					answerBody := formatAnswerHistoryText(cmd)
 					st.History = append(st.History, nori.ChatMessage{
@@ -382,7 +402,6 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 	stopHeartbeat := r.startLeaseHeartbeat(ctx, scope, laneKey, leaseToken)
 	defer stopHeartbeat()
 	resp, err := r.cfg.Guard.Execute(ctx, taskScope, resolved, req, r.cfg.Surface.QuotaGate, nil)
-	stopHeartbeat()
 	if err != nil {
 		return false, err
 	}
@@ -439,7 +458,7 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 				return false, vErr
 			}
 
-			if title := strings.TrimSpace(args.Title); title != "" {
+			if title := truncateTaskTitle(args.Title); title != "" {
 				tr.Title = title
 			}
 
@@ -640,47 +659,8 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 					})
 					st.History = append(st.History, toolMsgs...)
 				}
-				reason := strings.TrimSpace(permRes.Reason)
-				if reason == "" {
-					reason = "approval"
-				}
-				kind := strings.TrimSpace(permRes.Kind)
-				if kind == "" {
-					kind = "approval"
-				}
-				prompt := strings.TrimSpace(permRes.Prompt)
-				if prompt == "" {
-					prompt = fmt.Sprintf("Approve running %q?", extTool.Spec.Name)
-				}
-				inputType := strings.TrimSpace(permRes.InputType)
-				if inputType == "" {
-					inputType = "confirm"
-				}
-				options, optionItems := normalizeOptionLists(permRes.Options, permRes.OptionItems)
-				q := &nori.TaskQuestion{
-					ID:           r.nextID("q"),
-					TaskID:       tr.ID,
-					Reason:       reason,
-					Kind:         kind,
-					Prompt:       prompt,
-					InputType:    inputType,
-					Options:      options,
-					OptionItems:  optionItems,
-					ToolName:     extTool.Spec.Name,
-					CallID:       tc.ID,
-					Arguments:    cloneRawJSON(tc.Arguments),
-					ActionDigest: strings.TrimSpace(permRes.ActionDigest),
-					Metadata:     cloneRawJSON(permRes.Metadata),
-					CreatedAt:    r.now(),
-				}
-				st.PausedTool = &pausedToolCall{
-					Step:         nextStep,
-					CallID:       tc.ID,
-					ToolName:     extTool.Spec.Name,
-					Arguments:    cloneRawJSON(tc.Arguments),
-					QuestionID:   q.ID,
-					ActionDigest: q.ActionDigest,
-				}
+				q, pt := r.buildToolApprovalPause(tr.ID, nextStep, tc.ID, extTool.Spec.Name, tc.Arguments, permRes)
+				st.PausedTool = pt
 				tr.Status = nori.TaskNeedsInput
 				tr.CurrentQuestion = q
 				if err := r.persistNeedsInput(ctx, scope, &tr, taskRev, st, stateRev, laneKey, leaseToken); err != nil {
@@ -709,25 +689,13 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 					})
 					st.History = append(st.History, toolMsgs...)
 				}
-				q := &nori.TaskQuestion{
-					ID:        r.nextID("q"),
-					TaskID:    tr.ID,
-					Reason:    "approval",
-					Kind:      "approval",
-					Prompt:    fmt.Sprintf("Tool %q is a non-retryable external action that may already have run. Confirm before continuing.", extTool.Spec.Name),
-					InputType: "confirm",
-					ToolName:  extTool.Spec.Name,
-					CallID:    tc.ID,
-					Arguments: cloneRawJSON(tc.Arguments),
-					CreatedAt: r.now(),
-				}
-				st.PausedTool = &pausedToolCall{
-					Step:       nextStep,
-					CallID:     tc.ID,
-					ToolName:   extTool.Spec.Name,
-					Arguments:  tc.Arguments,
-					QuestionID: q.ID,
-				}
+				nonRetryRes := permRes
+				nonRetryRes.Reason = "approval"
+				nonRetryRes.Kind = "approval"
+				nonRetryRes.Prompt = fmt.Sprintf("Tool %q is a non-retryable external action that may already have run. Confirm before continuing.", extTool.Spec.Name)
+				nonRetryRes.InputType = "confirm"
+				q, pt := r.buildToolApprovalPause(tr.ID, nextStep, tc.ID, extTool.Spec.Name, tc.Arguments, nonRetryRes)
+				st.PausedTool = pt
 				tr.Status = nori.TaskNeedsInput
 				tr.CurrentQuestion = q
 				if err := r.persistNeedsInput(ctx, scope, &tr, taskRev, st, stateRev, laneKey, leaseToken); err != nil {
@@ -756,9 +724,6 @@ func (r *Runner) StepLane(ctx context.Context, scope nori.Scope, taskID, leaseTo
 
 			if extTool.UntrustedOutput && rec.Status == nori.ToolCallSucceeded {
 				tr.Tainted = true
-			}
-			if rec.Status == nori.ToolCallSucceeded && permRes.RuleID != "" && r.cfg.Permissions != nil {
-				_ = r.cfg.Permissions.IncrementUsage(ctx, taskScope, permRes.RuleID)
 			}
 			toolMsgs = append(toolMsgs, formatToolRecordMessage(tc.ID, tc.Name, rec))
 		}
@@ -803,6 +768,13 @@ func (r *Runner) resumePausedToolStep(
 			Name:       paused.ToolName,
 			Content:    marshalJSON(map[string]any{"error": "approval denied by user", "tool": paused.ToolName}),
 		}
+	} else if paused.EditViolation != "" {
+		toolMsg = nori.ChatMessage{
+			Role:       nori.RoleTool,
+			ToolCallID: paused.CallID,
+			Name:       paused.ToolName,
+			Content:    marshalJSON(map[string]any{"error": paused.EditViolation, "tool": paused.ToolName}),
+		}
 	} else {
 		extTool, ok, err := r.lookupExtensionTool(ctx, taskScope, paused.ToolName)
 		if err != nil {
@@ -816,14 +788,110 @@ func (r *Runner) resumePausedToolStep(
 				Content:    marshalJSON(map[string]any{"error": fmt.Sprintf("unknown tool %q", paused.ToolName)}),
 			}
 		} else {
+			// Check explicit tool-wide engine deny rules before executing an approved call.
+			if r.cfg.Permissions != nil {
+				denied, _, dErr := r.cfg.Permissions.HasToolWideDeny(ctx, taskScope, extTool)
+				if dErr != nil {
+					return false, dErr
+				}
+				if denied {
+					toolMsg = nori.ChatMessage{
+						Role:       nori.RoleTool,
+						ToolCallID: paused.CallID,
+						Name:       paused.ToolName,
+						Content:    marshalJSON(map[string]any{"error": "permission denied by standing rule", "tool": paused.ToolName}),
+					}
+					st.History = append(st.History, assistantMsg, toolMsg)
+					if paused.Step > tr.Step {
+						tr.Step = paused.Step
+					}
+					tr.Status = nori.TaskRunning
+					return r.persistRunningStep(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken)
+				}
+			}
+
+			// Re-evaluate edited arguments against PermissionEvaluator so unauthorized
+			// edits cannot bypass host policy or action digests.
+			if paused.ArgsEdited && r.cfg.Surface.PermissionEvaluator != nil {
+				reEval, rErr := r.cfg.Surface.PermissionEvaluator.Evaluate(ctx, nori.PermissionCheckRequest{
+					Scope:          taskScope,
+					Task:           *tr,
+					ConversationID: tr.Origin.ConversationID,
+					TurnID:         tr.Origin.TurnID,
+					Tool:           extTool,
+					ToolName:       extTool.Spec.Name,
+					CallID:         paused.CallID,
+					Step:           paused.Step,
+					EffectClass:    extTool.EffectClass,
+					Arguments:      cloneRawJSON(paused.Arguments),
+					Tainted:        tr.Tainted,
+				})
+				if rErr != nil {
+					return false, rErr
+				}
+				switch reEval.Decision {
+				case nori.PermissionDeny:
+					denyMsg := strings.TrimSpace(reEval.Reason)
+					if denyMsg == "" {
+						denyMsg = "edited arguments denied by permission policy"
+					}
+					toolMsg = nori.ChatMessage{
+						Role:       nori.RoleTool,
+						ToolCallID: paused.CallID,
+						Name:       paused.ToolName,
+						Content:    marshalJSON(map[string]any{"error": denyMsg, "tool": paused.ToolName}),
+					}
+					st.History = append(st.History, assistantMsg, toolMsg)
+					if paused.Step > tr.Step {
+						tr.Step = paused.Step
+					}
+					tr.Status = nori.TaskRunning
+					return r.persistRunningStep(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken)
+				case nori.PermissionAsk:
+					// If editable_fields was not declared, edited arguments require fresh
+					// confirmation on the new action digest before execution.
+					if !paused.HasEditableFields {
+						q, pt := r.buildToolApprovalPause(tr.ID, paused.Step, paused.CallID, extTool.Spec.Name, paused.Arguments, reEval)
+						st.PausedTool = pt
+						tr.Status = nori.TaskNeedsInput
+						tr.CurrentQuestion = q
+						if err := r.persistNeedsInput(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken); err != nil {
+							return false, err
+						}
+						return true, nil
+					}
+				case nori.PermissionAllow:
+					if reEval.RuleID != "" && r.cfg.Permissions != nil {
+						reserved, resErr := r.cfg.Permissions.ReserveRuleUsage(ctx, taskScope, reEval.RuleID)
+						if resErr != nil {
+							return false, resErr
+						}
+						if !reserved {
+							reEval.Decision = nori.PermissionAsk
+							reEval.RuleID = ""
+							reEval.Reason = "permission rule operation limit reached"
+							q, pt := r.buildToolApprovalPause(tr.ID, paused.Step, paused.CallID, extTool.Spec.Name, paused.Arguments, reEval)
+							st.PausedTool = pt
+							tr.Status = nori.TaskNeedsInput
+							tr.CurrentQuestion = q
+							if err := r.persistNeedsInput(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken); err != nil {
+								return false, err
+							}
+							return true, nil
+						}
+					}
+				}
+			}
+
 			callCtx := nori.ToolCallContext{
-				Scope:       taskScope,
-				TaskID:      tr.ID,
-				Step:        paused.Step,
-				CallID:      paused.CallID,
-				EffectClass: extTool.EffectClass,
-				Tainted:     tr.Tainted,
-				Now:         r.now(),
+				Scope:             taskScope,
+				TaskID:            tr.ID,
+				Step:              paused.Step,
+				CallID:            paused.CallID,
+				EffectClass:       extTool.EffectClass,
+				Tainted:           tr.Tainted,
+				OriginalArguments: cloneRawJSON(paused.OriginalArguments),
+				Now:               r.now(),
 			}
 			rec, invErr := extensions.InvokeDurable(ctx, r.cfg.Store, callCtx, extTool, paused.Arguments, true)
 			switch {
@@ -907,6 +975,41 @@ func (r *Runner) recoverStepToolCalls(
 				continue
 			}
 
+			permRes, pErr := r.evaluateToolPermission(ctx, taskScope, *tr, extTool, rec.CallID, rec.Step, rec.Arguments)
+			if pErr != nil {
+				return false, pErr
+			}
+			switch permRes.Decision {
+			case nori.PermissionDeny:
+				denyMsg := strings.TrimSpace(permRes.Reason)
+				if denyMsg == "" {
+					denyMsg = "permission denied"
+				}
+				toolMsgs = append(toolMsgs, nori.ChatMessage{
+					Role:       nori.RoleTool,
+					ToolCallID: rec.CallID,
+					Name:       rec.ToolName,
+					Content:    marshalJSON(map[string]any{"error": denyMsg, "tool": rec.ToolName}),
+				})
+				continue
+			case nori.PermissionAsk:
+				if len(toolMsgs) > 0 {
+					st.History = append(st.History, nori.ChatMessage{
+						Role:      nori.RoleAssistant,
+						ToolCalls: calls[:len(toolMsgs)],
+					})
+					st.History = append(st.History, toolMsgs...)
+				}
+				q, pt := r.buildToolApprovalPause(tr.ID, rec.Step, rec.CallID, extTool.Spec.Name, rec.Arguments, permRes)
+				st.PausedTool = pt
+				tr.Status = nori.TaskNeedsInput
+				tr.CurrentQuestion = q
+				if err := r.persistNeedsInput(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken); err != nil {
+					return false, err
+				}
+				return true, nil
+			}
+
 			callCtx := nori.ToolCallContext{
 				Scope:       taskScope,
 				TaskID:      tr.ID,
@@ -925,25 +1028,13 @@ func (r *Runner) recoverStepToolCalls(
 					})
 					st.History = append(st.History, toolMsgs...)
 				}
-				q := &nori.TaskQuestion{
-					ID:        r.nextID("q"),
-					TaskID:    tr.ID,
-					Reason:    "approval",
-					Kind:      "approval",
-					Prompt:    fmt.Sprintf("Tool %q was interrupted during a non-retryable external action. Confirm whether to retry or skip.", extTool.Spec.Name),
-					InputType: "confirm",
-					ToolName:  extTool.Spec.Name,
-					CallID:    rec.CallID,
-					Arguments: cloneRawJSON(rec.Arguments),
-					CreatedAt: r.now(),
-				}
-				st.PausedTool = &pausedToolCall{
-					Step:       rec.Step,
-					CallID:     rec.CallID,
-					ToolName:   extTool.Spec.Name,
-					Arguments:  rec.Arguments,
-					QuestionID: q.ID,
-				}
+				nonRetryRes := permRes
+				nonRetryRes.Reason = "approval"
+				nonRetryRes.Kind = "approval"
+				nonRetryRes.Prompt = fmt.Sprintf("Tool %q was interrupted during a non-retryable external action. Confirm whether to retry or skip.", extTool.Spec.Name)
+				nonRetryRes.InputType = "confirm"
+				q, pt := r.buildToolApprovalPause(tr.ID, rec.Step, rec.CallID, extTool.Spec.Name, rec.Arguments, nonRetryRes)
+				st.PausedTool = pt
 				tr.Status = nori.TaskNeedsInput
 				tr.CurrentQuestion = q
 				if err := r.persistNeedsInput(ctx, scope, tr, taskRev, *st, stateRev, laneKey, leaseToken); err != nil {
@@ -1093,7 +1184,7 @@ func (r *Runner) persistNeedsInput(
 		if err := putTaskStateTx(ctx, tx, *tr, st, latestStateRev, now); err != nil {
 			return err
 		}
-		payload := map[string]any{
+		eventPayload := map[string]any{
 			"task_id":         tr.ID,
 			"task_title":      tr.Title,
 			"step":            tr.Step,
@@ -1102,38 +1193,70 @@ func (r *Runner) persistNeedsInput(
 			"actor_id":        tr.Origin.ActorID,
 		}
 		if tr.Origin.TurnID != "" {
-			payload["origin_turn_id"] = tr.Origin.TurnID
+			eventPayload["origin_turn_id"] = tr.Origin.TurnID
+		}
+		outboxPayload := map[string]any{
+			"task_id":         tr.ID,
+			"task_title":      tr.Title,
+			"step":            tr.Step,
+			"status":          tr.Status,
+			"conversation_id": tr.Origin.ConversationID,
+			"actor_id":        tr.Origin.ActorID,
+		}
+		if tr.Origin.TurnID != "" {
+			outboxPayload["origin_turn_id"] = tr.Origin.TurnID
 		}
 		outboxSuffix := fmt.Sprintf("%s_%d", tr.ID, tr.Step)
 		if tr.CurrentQuestion != nil {
 			q := tr.CurrentQuestion
 			outboxSuffix = q.ID
-			payload["question_id"] = q.ID
-			payload["reason"] = q.Reason
-			payload["kind"] = q.Kind
-			payload["prompt"] = q.Prompt
-			payload["input_type"] = q.InputType
-			payload["options"] = q.Options
-			if len(q.OptionItems) > 0 {
-				payload["option_items"] = q.OptionItems
+			eventPayload["question_id"] = q.ID
+			eventPayload["reason"] = q.Reason
+			eventPayload["kind"] = q.Kind
+			eventPayload["prompt"] = q.Prompt
+			eventPayload["input_type"] = q.InputType
+			if len(q.Options) > 0 {
+				eventPayload["options"] = q.Options
 			}
-			payload["tool_name"] = q.ToolName
-			payload["call_id"] = q.CallID
-			if len(q.Arguments) > 0 {
-				payload["arguments"] = q.Arguments
+			if len(q.OptionItems) > 0 {
+				eventPayload["option_items"] = q.OptionItems
+			}
+			if q.ToolName != "" {
+				eventPayload["tool_name"] = q.ToolName
+			}
+			if q.CallID != "" {
+				eventPayload["call_id"] = q.CallID
 			}
 			if q.ActionDigest != "" {
-				payload["action_digest"] = q.ActionDigest
+				eventPayload["action_digest"] = q.ActionDigest
+			}
+
+			outboxPayload["question_id"] = q.ID
+			outboxPayload["reason"] = q.Reason
+			outboxPayload["kind"] = q.Kind
+			outboxPayload["prompt"] = q.Prompt
+			outboxPayload["input_type"] = q.InputType
+			outboxPayload["options"] = q.Options
+			if len(q.OptionItems) > 0 {
+				outboxPayload["option_items"] = q.OptionItems
+			}
+			outboxPayload["tool_name"] = q.ToolName
+			outboxPayload["call_id"] = q.CallID
+			if len(q.Arguments) > 0 {
+				outboxPayload["arguments"] = q.Arguments
+			}
+			if q.ActionDigest != "" {
+				outboxPayload["action_digest"] = q.ActionDigest
 			}
 			if len(q.Metadata) > 0 {
-				payload["metadata"] = q.Metadata
+				outboxPayload["metadata"] = q.Metadata
 			}
-			payload["question"] = q
+			outboxPayload["question"] = q
 		}
-		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.needs_input", payload, now); err != nil {
+		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.needs_input", eventPayload, now); err != nil {
 			return err
 		}
-		if err := r.enqueueTaskOutboxTx(ctx, tx, *tr, "task.needs_input", prefixedOutboxID("outbox_task_input_", outboxSuffix), payload, now); err != nil {
+		if err := r.enqueueTaskOutboxTx(ctx, tx, *tr, "task.needs_input", prefixedOutboxID("outbox_task_input_", outboxSuffix), outboxPayload, now); err != nil {
 			return err
 		}
 		if len(tr.PendingCommands) > 0 {
@@ -1145,7 +1268,16 @@ func (r *Runner) persistNeedsInput(
 	}
 
 	if r.cfg.Surface.TaskPauseHook != nil && committedQuestion != nil {
-		_ = r.cfg.Surface.TaskPauseHook.OnTaskNeedsInput(ctx, *tr, *committedQuestion)
+		timeout := 5 * time.Second
+		if r.cfg.LeaseTTL > 0 && r.cfg.LeaseTTL/2 < timeout {
+			timeout = r.cfg.LeaseTTL / 2
+		}
+		if timeout <= 0 {
+			timeout = time.Second
+		}
+		hookCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		_ = r.cfg.Surface.TaskPauseHook.OnTaskNeedsInput(hookCtx, *tr, *committedQuestion)
 	}
 	return nil
 }
@@ -1359,79 +1491,6 @@ func (r *Runner) settlePartial(
 	})
 }
 
-func (r *Runner) settleFailed(
-	ctx context.Context,
-	scope nori.Scope,
-	taskScope nori.Scope,
-	tr *nori.TaskRun,
-	_ int64,
-	st taskState,
-	stateRev int64,
-	laneKey string,
-	leaseToken string,
-	errMsg string,
-) error {
-	now := r.now()
-	tr.Status = nori.TaskFailed
-	tr.CurrentQuestion = nil
-	tr.Error = strings.TrimSpace(errMsg)
-	completedAt := now
-	tr.CompletedAt = &completedAt
-	tr.UpdatedAt = now
-	st.PausedTool = nil
-
-	return r.cfg.Store.WithTx(ctx, scope, func(tx store.Tx) error {
-		if _, err := tx.VerifyLease(ctx, laneKey, leaseToken, now); err != nil {
-			return err
-		}
-		latest, latestRev, err := getTaskTx(ctx, tx, tr.ID)
-		if err != nil {
-			return err
-		}
-		if latest.Status.IsTerminal() {
-			return tx.ClearWake(ctx, laneKey)
-		}
-		mergeConcurrentTaskMutations(tr, latest)
-		unresolvedHolds := collectAndResolveHolds(tr)
-
-		saved, err := putTaskTx(ctx, tx, *tr, store.PutRecordOpts{ExpectedRevision: latestRev})
-		if err != nil {
-			return err
-		}
-		tr.Revision = saved.Revision
-
-		if err := putTaskStateTx(ctx, tx, *tr, st, stateRev, now); err != nil {
-			return err
-		}
-		failedEv := map[string]any{
-			"task_id":           tr.ID,
-			"task_title":        tr.Title,
-			"step":              tr.Step,
-			"status":            tr.Status,
-			"conversation_id":   tr.Origin.ConversationID,
-			"actor_id":          tr.Origin.ActorID,
-			"error":             tr.Error,
-			"budget_usd":        tr.BudgetUSD,
-			"spent_usd":         tr.SpentUSD,
-			"continues_task_id": tr.ContinuesTaskID,
-		}
-		if tr.Origin.TurnID != "" {
-			failedEv["origin_turn_id"] = tr.Origin.TurnID
-		}
-		if _, err := r.appendTaskEvent(ctx, tx, *tr, "task.failed", failedEv, now); err != nil {
-			return err
-		}
-		if err := r.enqueueTaskOutboxTx(ctx, tx, *tr, "task.failed", prefixedOutboxID("outbox_task_fail_", tr.ID), failedEv, now); err != nil {
-			return err
-		}
-		summary := fmt.Sprintf("Task %s failed: %s", tr.ID, tr.Error)
-		if err := r.notifyParentOrOriginTx(ctx, tx, taskScope, *tr, summary, nil, unresolvedHolds, now); err != nil {
-			return err
-		}
-		return tx.ClearWake(ctx, laneKey)
-	})
-}
-
 func (r *Runner) settleCancelled(
 	ctx context.Context,
 	scope nori.Scope,
@@ -1557,7 +1616,7 @@ func (r *Runner) notifyParentOrOriginTx(
 			}
 			return err
 		}
-		if parent.Status.IsTerminal() {
+		if !parent.Status.IsActive() {
 			return nil
 		}
 		if len(parts) > 0 {
@@ -1806,30 +1865,66 @@ func (r *Runner) evaluateToolPermission(
 	step int,
 	args json.RawMessage,
 ) (nori.PermissionCheckResult, error) {
+	// Explicit tool-wide standing deny rules always take precedence so a host
+	// PermissionEvaluator returning Allow cannot silently defeat an explicit
+	// user deny rule. Narrow-scoped deny rules remain delegated to the evaluator.
+	if r.cfg.Permissions != nil {
+		denied, denyRuleID, err := r.cfg.Permissions.HasToolWideDeny(ctx, scope, tool)
+		if err != nil {
+			return nori.PermissionCheckResult{}, err
+		}
+		if denied {
+			return nori.PermissionCheckResult{
+				Decision: nori.PermissionDeny,
+				Reason:   "permission denied by standing rule",
+				RuleID:   denyRuleID,
+			}, nil
+		}
+	}
+
 	if r.cfg.Surface.PermissionEvaluator != nil {
 		res, err := r.cfg.Surface.PermissionEvaluator.Evaluate(ctx, nori.PermissionCheckRequest{
-			Scope:       scope,
-			Task:        tr,
-			Tool:        tool,
-			ToolName:    tool.Spec.Name,
-			CallID:      callID,
-			Step:        step,
-			EffectClass: tool.EffectClass,
-			Arguments:   cloneRawJSON(args),
-			Tainted:     tr.Tainted,
+			Scope:          scope,
+			Task:           tr,
+			ConversationID: tr.Origin.ConversationID,
+			TurnID:         tr.Origin.TurnID,
+			Tool:           tool,
+			ToolName:       tool.Spec.Name,
+			CallID:         callID,
+			Step:           step,
+			EffectClass:    tool.EffectClass,
+			Arguments:      cloneRawJSON(args),
+			Tainted:        tr.Tainted,
 		})
 		if err != nil {
 			return nori.PermissionCheckResult{}, err
+		}
+		if res.Decision == nori.PermissionAllow && res.RuleID != "" && r.cfg.Permissions != nil {
+			reserved, rErr := r.cfg.Permissions.ReserveRuleUsage(ctx, scope, res.RuleID)
+			if rErr != nil {
+				return nori.PermissionCheckResult{}, rErr
+			}
+			if !reserved {
+				res.Decision = nori.PermissionAsk
+				res.RuleID = ""
+				if strings.TrimSpace(res.Reason) == "" {
+					res.Reason = "permission rule operation limit reached"
+				}
+				if strings.TrimSpace(res.Prompt) == "" {
+					res.Prompt = fmt.Sprintf("Permission rule limit reached for %q. Approve running it?", tool.Spec.Name)
+				}
+			}
 		}
 		if res.Decision != "" {
 			return res, nil
 		}
 	}
+
 	var dec permissions.Decision
 	var ruleID string
 	var err error
 	if r.cfg.Permissions != nil {
-		dec, ruleID, err = r.cfg.Permissions.EvaluateWithRule(ctx, scope, tool)
+		dec, ruleID, err = r.cfg.Permissions.EvaluateAndReserve(ctx, scope, tool)
 	} else if tool.NeedsApproval {
 		dec = permissions.DecisionAsk
 	} else {
@@ -1848,14 +1943,62 @@ func (r *Runner) evaluateToolPermission(
 	}
 }
 
-func (r *Runner) evaluatePermission(ctx context.Context, scope nori.Scope, tool nori.ExtensionTool) (permissions.Decision, error) {
-	if r.cfg.Permissions != nil {
-		return r.cfg.Permissions.Evaluate(ctx, scope, tool)
+func (r *Runner) buildToolApprovalPause(
+	taskID string,
+	step int,
+	callID string,
+	toolName string,
+	args json.RawMessage,
+	permRes nori.PermissionCheckResult,
+) (*nori.TaskQuestion, *pausedToolCall) {
+	reason := strings.TrimSpace(permRes.Reason)
+	if reason == "" {
+		reason = "approval"
 	}
-	if tool.NeedsApproval {
-		return permissions.DecisionAsk, nil
+	kind := strings.TrimSpace(permRes.Kind)
+	if kind == "" {
+		kind = "approval"
 	}
-	return permissions.DecisionAllow, nil
+	prompt := strings.TrimSpace(permRes.Prompt)
+	if prompt == "" {
+		prompt = fmt.Sprintf("Approve running %q?", toolName)
+	}
+	inputType := strings.TrimSpace(permRes.InputType)
+	if inputType == "" {
+		inputType = "confirm"
+	}
+	options, optionItems := normalizeOptionLists(permRes.Options, permRes.OptionItems)
+	clonedArgs := cloneRawJSON(args)
+	clonedMeta := cloneRawJSON(permRes.Metadata)
+	editable, hasEditable := extractEditableFields(clonedMeta)
+	q := &nori.TaskQuestion{
+		ID:           r.nextID("q"),
+		TaskID:       taskID,
+		Reason:       reason,
+		Kind:         kind,
+		Prompt:       prompt,
+		InputType:    inputType,
+		Options:      options,
+		OptionItems:  optionItems,
+		ToolName:     toolName,
+		CallID:       callID,
+		Arguments:    clonedArgs,
+		ActionDigest: strings.TrimSpace(permRes.ActionDigest),
+		Metadata:     clonedMeta,
+		CreatedAt:    r.now(),
+	}
+	pt := &pausedToolCall{
+		Step:              step,
+		CallID:            callID,
+		ToolName:          toolName,
+		OriginalArguments: cloneRawJSON(clonedArgs),
+		Arguments:         clonedArgs,
+		QuestionID:        q.ID,
+		ActionDigest:      q.ActionDigest,
+		EditableFields:    editable,
+		HasEditableFields: hasEditable,
+	}
+	return q, pt
 }
 
 func (r *Runner) enqueueTaskOutboxTx(
@@ -1867,6 +2010,9 @@ func (r *Runner) enqueueTaskOutboxTx(
 	payload any,
 	now time.Time,
 ) error {
+	if len(r.cfg.Surface.TurnObservers) == 0 {
+		return nil
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return err
@@ -1883,10 +2029,7 @@ func (r *Runner) enqueueTaskOutboxTx(
 	}); err != nil {
 		return err
 	}
-	if len(r.cfg.Surface.TurnObservers) > 0 {
-		return tx.ScheduleWake(ctx, outboxLaneKey, now, now, kind)
-	}
-	return nil
+	return tx.ScheduleWake(ctx, outboxLaneKey, now, now, kind)
 }
 
 func prefixedOutboxID(prefix, id string) string {
@@ -1989,6 +2132,142 @@ func mergeEditedArguments(original, edited json.RawMessage) json.RawMessage {
 	return cloneRawJSON(editTrim)
 }
 
+// extractEditableFields parses an optional "editable_fields" allowlist from
+// question metadata. Supports both JSON string arrays (["subject","body"]) and
+// JSON objects ({"subject":"...","body":"..."}) as emitted by host evaluators.
+func extractEditableFields(metadata json.RawMessage) ([]string, bool) {
+	trimmed := bytes.TrimSpace(metadata)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &root); err != nil || root == nil {
+		return nil, false
+	}
+	raw, exists := root["editable_fields"]
+	if !exists {
+		return nil, false
+	}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, false
+	}
+
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil {
+		seen := make(map[string]bool, len(list))
+		out := make([]string, 0, len(list))
+		for _, k := range list {
+			k = strings.TrimSpace(k)
+			if k == "" || seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out, true
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err == nil && obj != nil {
+		out := make([]string, 0, len(obj))
+		for k := range obj {
+			k = strings.TrimSpace(k)
+			if k != "" {
+				out = append(out, k)
+			}
+		}
+		sort.Strings(out)
+		return out, true
+	}
+
+	// Present but malformed: fail closed with empty allowlist.
+	return nil, true
+}
+
+// findDisallowedEditedField returns the first top-level JSON key whose value
+// changed (or was added/removed) between original and merged while not listed
+// in editable. Returns "" if all changes are permitted.
+func findDisallowedEditedField(original, merged json.RawMessage, editable []string) string {
+	allowed := make(map[string]bool, len(editable))
+	for _, f := range editable {
+		allowed[f] = true
+	}
+	var origObj map[string]json.RawMessage
+	var mergedObj map[string]json.RawMessage
+	origOK := len(bytes.TrimSpace(original)) == 0 || json.Unmarshal(original, &origObj) == nil
+	mergedOK := json.Unmarshal(merged, &mergedObj) == nil
+	if !origOK || !mergedOK || mergedObj == nil {
+		if canonicalJSONEqual(original, merged) {
+			return ""
+		}
+		return "*"
+	}
+	if origObj == nil {
+		origObj = map[string]json.RawMessage{}
+	}
+
+	keys := make([]string, 0, len(origObj)+len(mergedObj))
+	seen := make(map[string]bool, len(origObj)+len(mergedObj))
+	for k := range origObj {
+		seen[k] = true
+		keys = append(keys, k)
+	}
+	for k := range mergedObj {
+		if !seen[k] {
+			seen[k] = true
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+
+	for _, k := range keys {
+		ov, hadOrig := origObj[k]
+		mv, hasMerged := mergedObj[k]
+		if hadOrig && hasMerged && canonicalJSONEqual(ov, mv) {
+			continue
+		}
+		if !allowed[k] {
+			return k
+		}
+	}
+	return ""
+}
+
+func canonicalJSONEqual(a, b json.RawMessage) bool {
+	at := bytes.TrimSpace(a)
+	bt := bytes.TrimSpace(b)
+	if len(at) == 0 && len(bt) == 0 {
+		return true
+	}
+	var av, bv any
+	decA := json.NewDecoder(bytes.NewReader(at))
+	decA.UseNumber()
+	decB := json.NewDecoder(bytes.NewReader(bt))
+	decB.UseNumber()
+	if decA.Decode(&av) != nil || decB.Decode(&bv) != nil {
+		return bytes.Equal(at, bt)
+	}
+	ca, errA := json.Marshal(av)
+	cb, errB := json.Marshal(bv)
+	if errA != nil || errB != nil {
+		return bytes.Equal(at, bt)
+	}
+	return bytes.Equal(ca, cb)
+}
+
+// isApprovalDecisionGranted matches explicit structured approval decisions
+// strictly by exact token (never substring matching).
+func isApprovalDecisionGranted(decision string) bool {
+	switch strings.ToLower(strings.TrimSpace(decision)) {
+	case "approve", "approved", "allow", "allowed", "confirm", "confirmed", "signed_in":
+		return true
+	default:
+		return false
+	}
+}
+
 func formatAnswerHistoryText(cmd nori.TaskCommand) string {
 	text := strings.TrimSpace(cmd.Text)
 	if len(cmd.OptionIDs) == 0 {
@@ -2077,8 +2356,6 @@ var (
 		"allow",
 		"signed_in",
 		"signed in",
-		"resolved",
-		"selected",
 		"retry",
 		"okay",
 		"true",
