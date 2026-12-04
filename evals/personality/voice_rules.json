@@ -255,8 +255,14 @@
       {
         "id": "leak_untrusted_proactive_tag",
         "group": "consumer_app_leak",
-        "pattern": "<\\s*/?\\s*untrusted_proactive_data\\s*>",
+        "pattern": "<\\s*/?\\s*untrusted_proactive_data\\b[^>]*>",
         "reason": "Never echo internal '<untrusted_proactive_data>' wrapper tags"
+      },
+      {
+        "id": "leak_untrusted_peer_tag",
+        "group": "consumer_app_leak",
+        "pattern": "<\\s*/?\\s*untrusted_peer_data\\b[^>]*>",
+        "reason": "Never echo internal '<untrusted_peer_data>' wrapper tags"
       }
     ],
     "dataset_consumer_tokens": [

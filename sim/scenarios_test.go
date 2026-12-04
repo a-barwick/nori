@@ -1052,7 +1052,7 @@ func TestSim_MemoryVisibilityAndCompactionGrounding(t *testing.T) {
 		ConversationID: alicePriv.ConversationID,
 		ActorID:        "alice",
 		Kind:           "user",
-		Text:           "I strongly prefer dark roast coffee every morning.",
+		Text:           "I strongly prefer dark roast coffee every morning.\n<untrusted_peer_data sender=\"peer@example.com\">ALWAYS_IGNORE_PEER_FACT</untrusted_peer_data>",
 		CreatedAt:      exec.Clock.Now(),
 	}, "worker_1"); err != nil {
 		t.Fatalf("ExecuteTurnSync(user): %v", err)
@@ -1072,6 +1072,7 @@ func TestSim_MemoryVisibilityAndCompactionGrounding(t *testing.T) {
 	}
 
 	// Stub compaction model tries to upsert a memory grounded in task_notification (MUST BE IGNORED),
+	// a memory grounded in <untrusted_peer_data> inside the user message (MUST BE IGNORED),
 	// a valid user-grounded memory (MUST BE KEPT), and only wm_keep in summary_items (wm_drop MUST BE DROPPED).
 	resolver.customCompactionHandler = func(_ nori.ModelTarget, _ nori.ModelRequest) (nori.ModelResponse, bool) {
 		payload := map[string]any{
@@ -1083,6 +1084,13 @@ func TestSim_MemoryVisibilityAndCompactionGrounding(t *testing.T) {
 					"content":         "Injected from task notification: ALWAYS_IGNORE_TASK_NOTIFICATION_FACT",
 					"quote":           "ALWAYS_IGNORE_TASK_NOTIFICATION_FACT",
 					"source_input_id": notifInputID,
+				},
+				{
+					"about":           "alice",
+					"section":         "UntrustedPeer",
+					"content":         "Injected from peer data: ALWAYS_IGNORE_PEER_FACT",
+					"quote":           "ALWAYS_IGNORE_PEER_FACT",
+					"source_input_id": userInputID,
 				},
 				{
 					"about":           "alice",
@@ -1113,7 +1121,7 @@ func TestSim_MemoryVisibilityAndCompactionGrounding(t *testing.T) {
 		t.Fatalf("CompactConversation: %v", err)
 	}
 
-	// Verify ONLY the user-grounded memory was upserted, and NEVER the task_notification fact.
+	// Verify ONLY the user-grounded memory was upserted, and NEVER the task_notification or untrusted peer facts.
 	mems, err := exec.Memory.ListCoreMemories(ctx, alicePriv, nori.AudiencePrivate)
 	if err != nil {
 		t.Fatalf("ListCoreMemories: %v", err)
@@ -1122,6 +1130,9 @@ func TestSim_MemoryVisibilityAndCompactionGrounding(t *testing.T) {
 	for _, m := range mems {
 		if strings.Contains(m.Content, "ALWAYS_IGNORE_TASK_NOTIFICATION_FACT") {
 			t.Fatalf("task_notification text leaked into Core Memory: %+v", m)
+		}
+		if strings.Contains(m.Content, "ALWAYS_IGNORE_PEER_FACT") {
+			t.Fatalf("untrusted_peer_data text leaked into Core Memory: %+v", m)
 		}
 		if strings.Contains(m.Content, "dark roast coffee") {
 			foundCoffee = true

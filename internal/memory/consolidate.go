@@ -19,7 +19,10 @@ import (
 
 const minConsolidateHeartbeatInterval = 50 * time.Millisecond
 
-var untrustedProactiveDataRE = regexp.MustCompile(`(?is)<untrusted_proactive_data\b[^>]*>.*?(?:</untrusted_proactive_data>|$)`)
+var (
+	untrustedProactiveDataRE = regexp.MustCompile(`(?is)<untrusted_proactive_data\b[^>]*>.*?(?:</untrusted_proactive_data>|$)`)
+	untrustedPeerDataRE      = regexp.MustCompile(`(?is)<untrusted_peer_data\b[^>]*>.*?(?:</untrusted_peer_data>|$)`)
+)
 
 type compactionModelOutput struct {
 	CoreUpserts     []compactionCoreUpsert    `json:"core_upserts"`
@@ -1149,7 +1152,8 @@ func listConversationRecords(ctx context.Context, tx store.Tx, kind, conversatio
 }
 
 func stripUntrustedProactiveData(text string) string {
-	return untrustedProactiveDataRE.ReplaceAllString(text, "")
+	stripped := untrustedProactiveDataRE.ReplaceAllString(text, "")
+	return untrustedPeerDataRE.ReplaceAllString(stripped, "")
 }
 
 func redactMessageForPrompt(m nori.Message, sourceInputID string, tombstones []nori.MemoryTombstone) nori.Message {

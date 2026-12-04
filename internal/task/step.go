@@ -2348,7 +2348,7 @@ func collectAndResolveHolds(tr *nori.TaskRun) []nori.TaskHold {
 }
 
 var (
-	untrustedCloseTagRe = regexp.MustCompile(`(?i)</?untrusted_proactive_data\b[^>]*>`)
+	untrustedCloseTagRe = regexp.MustCompile(`(?i)</?untrusted_(?:proactive|peer)_data\b[^>]*>`)
 
 	approvalNegationTokens = map[string]bool{
 		"no":        true,
