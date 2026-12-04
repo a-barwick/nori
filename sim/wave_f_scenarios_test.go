@@ -257,7 +257,8 @@ func TestSim_WaveF_ModelOverrideAndUserMessageFields(t *testing.T) {
 		t.Fatalf("missing user message for badMetaTurn %s", badMetaTurn.ID)
 	}
 
-	// Direct EnqueueInput with Kind "intro" or "reaction" must not create RoleUser messages.
+	// Direct EnqueueInput with non-user kinds ("intro", "reaction", "task_notification", "work_request")
+	// must never persist visible RoleUser messages or set UserMessageID.
 	beforeCount := len(msgs)
 	silentIntro, err := exec.Conversations.EnqueueInput(ctx, sc, nori.AudiencePrivate, nori.Input{
 		ID:        "in_direct_intro",
@@ -283,12 +284,36 @@ func TestSim_WaveF_ModelOverrideAndUserMessageFields(t *testing.T) {
 	if silentReact.UserMessageID != "" {
 		t.Fatalf("reaction turn must have empty UserMessageID, got %q", silentReact.UserMessageID)
 	}
+	silentNotif, err := exec.Conversations.EnqueueInput(ctx, sc, nori.AudiencePrivate, nori.Input{
+		ID:        "in_direct_task_notif",
+		Kind:      "task_notification",
+		Text:      "Interaction int_abc resolved (approve)",
+		CreatedAt: exec.Clock.Advance(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueInput task_notification: %v", err)
+	}
+	if silentNotif.UserMessageID != "" {
+		t.Fatalf("task_notification turn must have empty UserMessageID, got %q", silentNotif.UserMessageID)
+	}
+	silentWorkReq, err := exec.Conversations.EnqueueInput(ctx, sc, nori.AudiencePrivate, nori.Input{
+		ID:        "in_direct_work_req",
+		Kind:      "work_request",
+		Text:      "[Automation: Morning Check] Summarize inbox",
+		CreatedAt: exec.Clock.Advance(time.Second),
+	})
+	if err != nil {
+		t.Fatalf("EnqueueInput work_request: %v", err)
+	}
+	if silentWorkReq.UserMessageID != "" {
+		t.Fatalf("work_request turn must have empty UserMessageID, got %q", silentWorkReq.UserMessageID)
+	}
 	afterMsgs, err := exec.Conversations.ListMessages(ctx, sc, sc.ConversationID, 0)
 	if err != nil {
 		t.Fatalf("ListMessages after silent kinds: %v", err)
 	}
 	if len(afterMsgs) != beforeCount {
-		t.Fatalf("intro/reaction EnqueueInput must not persist RoleUser messages: before=%d after=%d", beforeCount, len(afterMsgs))
+		t.Fatalf("non-user EnqueueInput must not persist RoleUser messages: before=%d after=%d", beforeCount, len(afterMsgs))
 	}
 }
 

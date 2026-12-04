@@ -1701,7 +1701,6 @@ func (r *Runner) notifyParentOrOriginTx(
 
 	inputID := r.nextID("in")
 	turnID := r.nextID("turn")
-	msgID := r.nextID("msg")
 	text := b.String()
 
 	input := nori.Input{
@@ -1728,25 +1727,11 @@ func (r *Runner) notifyParentOrOriginTx(
 		Status:         nori.TurnPending,
 		CreatedAt:      now,
 	}
-	msg := nori.Message{
-		ID:             msgID,
-		TurnID:         turnID,
-		ConversationID: convID,
-		ActorID:        tr.Origin.ActorID,
-		ActorName:      tr.Origin.ActorName,
-		Role:           nori.RoleUser,
-		Text:           text,
-		Status:         nori.MessageCompleted,
-		CreatedAt:      now,
-	}
 
 	if err := putRecordJSONTx(ctx, tx, tr.NamespaceID, tr.AgentID, store.KindInput, convID+"/"+inputID, tr.Origin.ActorID, input, now); err != nil {
 		return err
 	}
 	if err := putRecordJSONTx(ctx, tx, tr.NamespaceID, tr.AgentID, store.KindTurn, convID+"/"+turnID, tr.Origin.ActorID, turn, now); err != nil {
-		return err
-	}
-	if err := putRecordJSONTx(ctx, tx, tr.NamespaceID, tr.AgentID, store.KindMessage, convID+"/"+msgID, tr.Origin.ActorID, msg, now); err != nil {
 		return err
 	}
 

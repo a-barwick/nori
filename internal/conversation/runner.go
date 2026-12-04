@@ -280,7 +280,8 @@ func validateReactionEmoji(raw string) (string, error) {
 
 // EnqueueInput validates scope and IDs, ensures the conversation exists with
 // matching audience and private ownership, and in ONE atomic RLS transaction
-// persists Input, pending Turn, user Message, turn.queued event, and lane wake.
+// persists Input, pending Turn, user Message (only for Kind=="user"),
+// turn.queued event, and lane wake.
 func (r *Runner) EnqueueInput(ctx context.Context, scope nori.Scope, audience nori.Audience, input nori.Input) (nori.Turn, error) {
 	if err := scope.Validate(); err != nil {
 		return nori.Turn{}, err
@@ -363,7 +364,7 @@ func (r *Runner) EnqueueInput(ctx context.Context, scope nori.Scope, audience no
 		input.CreatedAt = input.CreatedAt.UTC()
 	}
 
-	persistUserMsg := input.Kind != "intro" && input.Kind != "reaction"
+	persistUserMsg := input.Kind == "user"
 
 	const maxEnqueueAttempts = 8
 	var turn nori.Turn
